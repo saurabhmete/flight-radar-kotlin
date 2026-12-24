@@ -47,6 +47,11 @@
 // POSIX timezone string (default: Germany)
 #define TIMEZONE  "CET-1CEST,M3.5.0,M10.5.0/3"
 
+// ── Brightness ────────────────────────────────────────────────────────────────
+#define NIGHT_BRIGHTNESS  60        // 1-255, used from sunset to sunrise
+#define SLEEP_FROM        "00:00"   // screen off between these times; a tap wakes it
+#define SLEEP_UNTIL       "07:00"   // set both to the same time to never switch off
+
 // ── Wireless updates ──────────────────────────────────────────────────────────
 // At least 8 characters. Remove the line to disable wireless updates.
 #define OTA_PASSWORD  "choose_a_password"

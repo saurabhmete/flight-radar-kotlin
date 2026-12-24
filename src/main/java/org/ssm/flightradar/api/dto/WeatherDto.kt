@@ -16,5 +16,17 @@ data class WeatherDto(
     val sunrise: String?,
     val sunset: String?,
     @SerialName("moon_phase") val moonPhase: Double,
-    @SerialName("updated_at") val updatedAt: Long
+    @SerialName("updated_at") val updatedAt: Long,
+    /** The next hours, not including the current one. */
+    val hourly: List<HourDto> = emptyList()
+)
+
+@Serializable
+data class HourDto(
+    /** Local time, HH:mm */
+    val time: String,
+    @SerialName("temperature_c") val temperatureC: Double,
+    @SerialName("rain_pct") val rainPct: Int?,
+    val code: Int,
+    @SerialName("is_day") val isDay: Boolean
 )

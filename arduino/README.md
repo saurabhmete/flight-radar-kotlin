@@ -85,6 +85,10 @@ A new firmware has to run for 30 seconds before it is accepted. If it crashes or
 
 **Don't serve the firmware from the backend or commit it:** the binary contains the WiFi password and Spotify credentials, and the backend is public through Tailscale Funnel.
 
+## Brightness
+
+From sunset to sunrise the display dims to `NIGHT_BRIGHTNESS` (1-255). Between `SLEEP_FROM` and `SLEEP_UNTIL` it switches off and stops all network requests, unless music is playing. Any tap wakes it at full brightness for a minute. All three are optional settings in `config.h`; the defaults are 60, `00:00` and `07:00`.
+
 ## Touch
 
 | Gesture | Where | Action |

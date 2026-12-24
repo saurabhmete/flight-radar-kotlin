@@ -13,6 +13,16 @@ enum WeatherIcon {
   WEATHER_UNKNOWN
 };
 
+#define FORECAST_HOURS 6
+
+struct HourForecast {
+  uint8_t     hour;       // local time, 0-23
+  int8_t      temp_c;
+  uint8_t     rain_pct;   // chance of precipitation
+  WeatherIcon icon;
+  bool        is_night;
+};
+
 struct Weather {
   float       temp_c;
   float       feels_c;
@@ -23,6 +33,9 @@ struct Weather {
   char        condition[28];
   bool        is_night;   // true when sun is below horizon
   float       moon_phase; // 0.0=new moon 0.25=first quarter 0.5=full 0.75=last quarter
+  HourForecast hours[FORECAST_HOURS];   // starting with the next full hour
+  uint8_t     hour_count;
+  uint32_t    sunrise, sunset;          // unix time, today; 0 = unknown
   bool        valid;
 };
 

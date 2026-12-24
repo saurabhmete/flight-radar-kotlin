@@ -32,7 +32,7 @@ The display picks one of three screens automatically (swipe to switch by hand, s
 
 - **Now Playing** — full-width album art (280px), song title, artist, album name, live progress bar updating every second, touch playback controls
 - **Flights** — primary card (callsign, route, operator, aircraft photo, altitude/speed/distance) + two compact cards + mini radar
-- **Weather** — temperature, feels like, condition icon, wind/humidity, moon phase at night (open-meteo + NTP)
+- **Weather** — temperature, feels like, animated condition, wind/humidity, moon phase at night, the next six hours (open-meteo + NTP)
 
 ### Hardware
 | Pin function | GPIO |
@@ -122,7 +122,7 @@ Ktor REST API  →  Responsive HTML/CSS/JS UI
 - Aircraft silhouette SVG rotates by `true_track` heading
 - Aircraft photos displayed full-width without cropping (`object-fit: contain`)
 - Callsign + ICAO24 shown side by side
-- Weather, moon phase and a cloud-cover hint when nothing is overhead
+- Weather, a six-hour forecast, moon phase and a cloud-cover hint when nothing is overhead
 - "Look NE · 32° up" on every full card
 - 15-second polling (paused in background tabs) with `onerror` image fallback
 
@@ -153,7 +153,7 @@ Returns flights passing the visibility model, fully enriched. Each flight includ
 All clients share one OpenSky snapshot, and positions are projected forward along each track to the time of the request.
 
 ### `GET /api/weather`
-Current weather at the observer (Open-Meteo, no key, cached 10 min), including cloud cover, sunrise/sunset and moon phase. `503` if unavailable.
+Current weather at the observer (Open-Meteo, no key, cached 10 min), including cloud cover, sunrise/sunset, moon phase and the next six hours. `503` if unavailable.
 
 ### `GET /api/image/proxy?u=<url>&w=<px>&h=<px>`
 Resized JPEG of an aircraft photo or album cover for the ESP32. Allowlisted hosts only.

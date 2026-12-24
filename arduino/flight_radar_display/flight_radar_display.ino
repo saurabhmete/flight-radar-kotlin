@@ -23,6 +23,13 @@
 #include "touch.h"
 #include "ota.h"
 
+#ifndef NIGHT_BRIGHTNESS
+#define NIGHT_BRIGHTNESS 60
+#endif
+#ifndef SLEEP_FROM
+#define SLEEP_FROM  "00:00"
+#define SLEEP_UNTIL "07:00"
+#endif
 #ifndef TIMEZONE
 #define TIMEZONE "CET-1CEST,M3.5.0,M10.5.0/3"   // Germany; override in config.h
 #endif
@@ -58,6 +65,33 @@ static Hold         flightHold = {TOUCH_HOLD_MS, false, 0};   // flight picked b
 static char         heldIcao[8] = {};
 static Hold         pauseHold  = {PAUSE_HOLD_MS, false, 0};   // time to press play again
 
+static Hold         wakeHold   = {TOUCH_HOLD_MS, false, 0};   // full brightness after a touch
+static bool         asleep     = false;
+
+// ── Brightness ────────────────────────────────────────────────────────────────
+static int parseMinutes(const char *hhmm) {
+  int h = 0, m = 0;
+  sscanf(hhmm, "%d:%d", &h, &m);
+  return h * 60 + m;
+}
+
+static bool inSleepHours() {
+  static const int from = parseMinutes(SLEEP_FROM), until = parseMinutes(SLEEP_UNTIL);
+  struct tm ti;
+  if (from == until || !getLocalTime(&ti, 0)) return false;
+  int now = ti.tm_hour * 60 + ti.tm_min;
+  return from < until ? (now >= from && now < until) : (now >= from || now < until);
+}
+
+static int wantedBrightness() {
+  if (wakeHold.active()) return 255;
+  // Don't switch off in the middle of a song.
+  if (inSleepHours() && !(state.track.valid && state.track.is_playing)) return 0;
+  uint32_t now = (uint32_t)time(nullptr);
+  bool dark = state.weather.sunset != 0 && (now < state.weather.sunrise || now >= state.weather.sunset);
+  return dark ? NIGHT_BRIGHTNESS : 255;
+}
+
 // ── Setup ─────────────────────────────────────────────────────────────────────
 void setup() {
   Serial.begin(115200);
@@ -83,6 +117,7 @@ void setup() {
   netInit();
   otaInit();
   statsAt = millis();
+  wakeHold.start();   // show something after a restart, even at night
 
   // Stay on the splash screen until there is something to show.
   for (t0 = millis(); millis() - t0 < 10000 && !_net.flightsVer; ) { otaLoop(); delay(20); }
@@ -208,16 +243,29 @@ void loop() {
   if (displayInvalidated) { displayInvalidated = false; dirty = true; }
 
   // The WiFi stack reconnects by itself; reboot only if it hasn't managed to for a while.
-  if (WiFi.status() == WL_CONNECTED) lastWifiOk = millis();
+  // Not while asleep: with the router off at night, every reboot would light up the room.
+  if (WiFi.status() == WL_CONNECTED || asleep) lastWifiOk = millis();
   else if (millis() - lastWifiOk >= WIFI_REBOOT_MS) ESP.restart();
 
   Gesture g;
-  while (touchNext(g)) handleGesture(g);
+  while (touchNext(g)) {
+    wakeHold.start();
+    if (!asleep) handleGesture(g);   // the touch that wakes the screen does nothing else
+  }
   syncNet();
+
+  int brightness = wantedBrightness();
+  if (brightness == 0 && _blLevel == 0) asleep = true;
+  else if (brightness > 0) asleep = false;
+  if (asleep != netAsleep) {
+    netAsleep = asleep;
+    Serial.printf("[display] %s\n", asleep ? "asleep" : "awake");
+    if (!asleep) { backlightSet(NIGHT_BRIGHTNESS); dirty = true; }   // light up at once, then brighten
+  }
+  if (asleep) { statsAt = millis(); frames = 0; delay(20); return; }
 
   DisplayMode mode = wantedMode();
   netWantFlights = mode != MODE_MUSIC;
-  netWantWeather = mode == MODE_WEATHER;
 
   if (mode != shownMode) {
     backlightFade(false);
@@ -230,6 +278,7 @@ void loop() {
     bool full = dirty;
     dirty = false;
     lastFrame = millis();
+    backlightApproach(brightness);
     draw(mode, full);
     frames++;
   }

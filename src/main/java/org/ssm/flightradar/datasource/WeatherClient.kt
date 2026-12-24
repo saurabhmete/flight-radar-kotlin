@@ -19,7 +19,7 @@ fun interface WeatherDataSource {
 }
 
 @Serializable
-data class OpenMeteoResponse(val current: Current, val daily: Daily? = null) {
+data class OpenMeteoResponse(val current: Current, val daily: Daily? = null, val hourly: Hourly? = null) {
     @Serializable
     data class Current(
         @SerialName("temperature_2m") val temperature: Double,
@@ -29,6 +29,16 @@ data class OpenMeteoResponse(val current: Current, val daily: Daily? = null) {
         @SerialName("weather_code") val code: Int,
         @SerialName("is_day") val isDay: Int,
         @SerialName("cloud_cover") val cloudCover: Int
+    )
+
+    /** Parallel lists, one entry per hour, starting with the current hour. */
+    @Serializable
+    data class Hourly(
+        val time: List<String> = emptyList(),
+        @SerialName("temperature_2m") val temperature: List<Double?> = emptyList(),
+        @SerialName("weather_code") val code: List<Int?> = emptyList(),
+        @SerialName("precipitation_probability") val rainPct: List<Int?> = emptyList(),
+        @SerialName("is_day") val isDay: List<Int?> = emptyList()
     )
 
     @Serializable
@@ -58,6 +68,8 @@ class WeatherClient(private val config: AppConfig) : WeatherDataSource {
             )
             parameter("daily", "sunrise,sunset")
             parameter("forecast_days", 1)
+            parameter("hourly", "temperature_2m,weather_code,precipitation_probability,is_day")
+            parameter("forecast_hours", 7) // the current hour plus the next six
             parameter("wind_speed_unit", "kmh")
             parameter("timezone", "auto")
         }.body()

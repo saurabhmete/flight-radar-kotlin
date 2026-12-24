@@ -28,7 +28,7 @@ inline void otaInit() {
   }
   ArduinoOTA.setHostname(OTA_HOSTNAME);
   ArduinoOTA.setPassword(OTA_PASSWORD);
-  ArduinoOTA.onStart([]() { netPaused = true; showUpdateProgress(0); });
+  ArduinoOTA.onStart([]() { netPaused = true; backlightSet(255); showUpdateProgress(0); });
   ArduinoOTA.onProgress([](unsigned int done, unsigned int total) {
     static int last = -1;
     int pct = total ? (int)((uint64_t)done * 100 / total) : 0;

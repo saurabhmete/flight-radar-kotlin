@@ -13,7 +13,14 @@ class WeatherServiceTest {
         if (fail) error("down")
         OpenMeteoResponse(
             OpenMeteoResponse.Current(9.7, 6.9, 94, 17.6, 66, 0, 100),
-            OpenMeteoResponse.Daily(listOf("2026-12-24T08:34"), listOf("2026-12-24T16:24"))
+            OpenMeteoResponse.Daily(listOf("2026-12-24T08:34"), listOf("2026-12-24T16:24")),
+            OpenMeteoResponse.Hourly(
+                time = listOf("2026-12-24T23:00", "2026-12-25T00:00", "2026-12-25T01:00"),
+                temperature = listOf(10.0, 9.7, null),
+                code = listOf(61, 55, 51),
+                rainPct = listOf(100, null, 80),
+                isDay = listOf(0, 0, 0)
+            )
         )
     }) { now }
 
@@ -26,6 +33,15 @@ class WeatherServiceTest {
         now += 599
         service.current()
         assertEquals(1, calls)
+    }
+
+    @Test
+    fun `forecast skips the current hour and incomplete hours`() = runBlocking {
+        val h = service.current()!!.hourly.single()
+        assertEquals("00:00", h.time)
+        assertEquals(9.7, h.temperatureC)
+        assertNull(h.rainPct)
+        assertFalse(h.isDay)
     }
 
     @Test

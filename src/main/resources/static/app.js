@@ -294,6 +294,45 @@ function skyHint(w) {
   return 'Clear view of the sky';
 }
 
+const HOUR_ICONS = { clear: '☀️', partly: '⛅', cloudy: '☁️', fog: '🌫️', drizzle: '🌦️', rain: '🌧️', snow: '🌨️', storm: '⛈️' };
+const WET = ['drizzle', 'rain', 'snow', 'storm'];
+
+function hourIcon(h) {
+  const kind = weatherKind(h.code);
+  if (!h.is_day && kind === 'clear') return '🌙';
+  if (!h.is_day && kind === 'partly') return '☁️';
+  if (!h.is_day && kind === 'drizzle') return '🌧️';
+  return HOUR_ICONS[kind];
+}
+
+// The one change worth knowing: when it starts, or when it stops.
+function rainHint(w) {
+  const isWet  = x => WET.includes(weatherKind(x.code));
+  const wetNow = isWet(w);
+  for (const h of w.hourly) {
+    const pct = h.rain_pct ?? 0;
+    if (!wetNow && isWet(h) && pct >= 50) {
+      return `${weatherKind(h.code) === 'snow' ? 'Snow' : 'Rain'} likely around ${h.time}`;
+    }
+    if (wetNow && !isWet(h) && pct < 50) return `Dry from around ${h.time}`;
+  }
+  return wetNow ? 'Staying wet for the next hours' : '';
+}
+
+function forecastHtml(w) {
+  if (!w.hourly || !w.hourly.length) return '';
+  const hint = rainHint(w);
+  return `<div class="forecast">
+    ${hint ? `<div class="forecast-hint">${esc(hint)}</div>` : ''}
+    <div class="hours">${w.hourly.map(h => `<div class="hour">
+      <span class="hour-time">${esc(h.time)}</span>
+      <span class="hour-icon" aria-hidden="true">${hourIcon(h)}</span>
+      <span class="hour-temp">${Math.round(h.temperature_c)}°</span>
+      <span class="hour-rain${(h.rain_pct ?? 0) >= 30 ? ' hour-rain--likely' : ''}">${h.rain_pct == null ? '' : h.rain_pct + '%'}</span>
+    </div>`).join('')}</div>
+  </div>`;
+}
+
 function weatherHtml(w) {
   const sun = w.sunrise && w.sunset ? `Sun ${w.sunrise} – ${w.sunset}` : '';
   return `<section class="weather">
@@ -302,6 +341,7 @@ function weatherHtml(w) {
     <div class="weather-cond">${esc(w.condition)}</div>
     <div class="weather-meta">Feels like ${Math.round(w.feels_like_c)}° · Wind ${Math.round(w.wind_kmh)} km/h · Humidity ${w.humidity}%</div>
     <div class="weather-meta">${esc([skyHint(w), sun].filter(Boolean).join(' · '))}</div>
+    ${forecastHtml(w)}
   </section>`;
 }
 

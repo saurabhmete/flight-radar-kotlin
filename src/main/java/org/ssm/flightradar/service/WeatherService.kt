@@ -4,7 +4,9 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import org.slf4j.LoggerFactory
+import org.ssm.flightradar.api.dto.HourDto
 import org.ssm.flightradar.api.dto.WeatherDto
+import org.ssm.flightradar.datasource.OpenMeteoResponse
 import org.ssm.flightradar.datasource.WeatherDataSource
 import kotlin.math.floor
 
@@ -37,7 +39,8 @@ class WeatherService(
                     sunrise = r.daily?.sunrise?.firstOrNull()?.substringAfter('T'),
                     sunset = r.daily?.sunset?.firstOrNull()?.substringAfter('T'),
                     moonPhase = moonPhase(now),
-                    updatedAt = now
+                    updatedAt = now,
+                    hourly = r.hourly?.let(::toHours).orEmpty()
                 )
                 nextFetchEpoch = now + TTL_SECONDS
             } catch (e: CancellationException) {
@@ -60,6 +63,18 @@ class WeatherService(
             val cycles = (epoch - 947_182_440L) / 2_551_443.0 // since new moon of 2000-01-06
             return cycles - floor(cycles)
         }
+
+        /** Skips the current hour and any hour with missing values. */
+        private fun toHours(h: OpenMeteoResponse.Hourly): List<HourDto> =
+            h.time.indices.drop(1).mapNotNull { i ->
+                HourDto(
+                    time = h.time[i].substringAfter('T'),
+                    temperatureC = h.temperature.getOrNull(i) ?: return@mapNotNull null,
+                    rainPct = h.rainPct.getOrNull(i),
+                    code = h.code.getOrNull(i) ?: return@mapNotNull null,
+                    isDay = h.isDay.getOrNull(i) != 0
+                )
+            }
 
         /** WMO weather interpretation codes. */
         fun condition(code: Int): String = when (code) {

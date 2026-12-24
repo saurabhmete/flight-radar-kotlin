@@ -18,6 +18,7 @@ static float _moonPhase() {
 }
 
 static WeatherIcon _icon(int code) {
+  if (code < 0)                              return WEATHER_UNKNOWN;
   if (code <= 1)                             return WEATHER_CLEAR;
   if (code == 2)                             return WEATHER_PARTLY;
   if (code == 3)                             return WEATHER_CLOUDY;
@@ -49,13 +50,15 @@ static const char* _condition(int code) {
 }
 
 bool fetchWeather(Weather &out) {
-  char url[256];
+  char url[448];
   snprintf(url, sizeof(url),
     "https://api.open-meteo.com/v1/forecast"
     "?latitude=%.4f&longitude=%.4f"
     "&current=temperature_2m,apparent_temperature,relative_humidity_2m,"
     "wind_speed_10m,weather_code,is_day"
-    "&wind_speed_unit=kmh&timezone=auto",
+    "&hourly=temperature_2m,weather_code,precipitation_probability,is_day"
+    "&daily=sunrise,sunset&forecast_days=1&forecast_hours=7"
+    "&wind_speed_unit=kmh&timezone=auto&timeformat=unixtime",
     (double)OBSERVER_LAT, (double)OBSERVER_LON);
 
   Serial.println("[weather] GET " + String(url));
@@ -96,6 +99,24 @@ bool fetchWeather(Weather &out) {
   strncpy(out.condition, _condition(out.code), sizeof(out.condition) - 1);
   out.condition[sizeof(out.condition) - 1] = 0;
   out.moon_phase = _moonPhase();
+
+  out.sunrise = doc["daily"]["sunrise"][0] | 0u;
+  out.sunset  = doc["daily"]["sunset"][0]  | 0u;
+
+  // Entry 0 is the current hour, which the screen already shows.
+  JsonObject h = doc["hourly"];
+  out.hour_count = 0;
+  for (size_t i = 1; i < h["time"].size() && out.hour_count < FORECAST_HOURS; i++) {
+    HourForecast &f = out.hours[out.hour_count++];
+    time_t at = h["time"][i] | 0u;
+    struct tm ti;
+    localtime_r(&at, &ti);
+    f.hour     = ti.tm_hour;
+    f.temp_c   = (int8_t)roundf(h["temperature_2m"][i] | 0.0f);
+    f.rain_pct = h["precipitation_probability"][i] | 0;
+    f.icon     = _icon(h["weather_code"][i] | -1);
+    f.is_night = (h["is_day"][i] | 1) == 0;
+  }
   out.valid     = true;
 
   Serial.printf("[weather] %.1fC feels %.1fC  wind %dkm/h  hum %d%%  code %d (%s)  night=%d  moon=%.2f\n",

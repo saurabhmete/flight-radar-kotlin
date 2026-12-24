@@ -30,7 +30,7 @@ static SemaphoreHandle_t _netLock;
 static QueueHandle_t     _netCmds;
 static volatile bool     netPaused      = false;   // during a wireless update
 static volatile bool     netWantFlights = true;
-static volatile bool     netWantWeather = true;
+static volatile bool     netAsleep      = false;   // display is off: nothing to fetch for
 static volatile uint32_t _netCmdsDone   = 0;
 static uint32_t          _netCmdsSent   = 0;       // loop() only
 
@@ -134,11 +134,11 @@ static void _netTask(void *) {
       _netCmdsDone = _netCmdsDone + 1;
       continue;
     }
-    if (netPaused || WiFi.status() != WL_CONNECTED) continue;
+    if (netPaused || netAsleep || WiFi.status() != WL_CONNECTED) continue;
     if (imageLoadPending())                          imageLoad();
     else if (_reached(_spotifyNext))                 _netSpotify();
     else if (netWantFlights && _reached(_flightsNext)) _netFlights();
-    else if (netWantWeather && _reached(_weatherNext)) _netWeather();
+    else if (_reached(_weatherNext))                 _netWeather();   // also needed for sunset
   }
 }
 

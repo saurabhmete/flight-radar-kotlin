@@ -51,11 +51,22 @@ static Arduino_Canvas  *_gfx     = nullptr;
 
 static SemaphoreHandle_t _imgLock = nullptr;
 
-// Fade the backlight, used when switching screens.
+static int _blLevel = 255;   // 0 = off, 255 = full
+
+inline void backlightSet(int level) {
+  _blLevel = level;
+  ledcWrite(LCD_BL, level);
+}
+
+// Move a little towards the target; called once per frame for a smooth change (~1.5 s).
+inline void backlightApproach(int target) {
+  if (_blLevel != target) backlightSet(_blLevel + constrain(target - _blLevel, -8, 8));
+}
+
+// Quick fade out or back in to the current level, used when switching screens.
 inline void backlightFade(bool on) {
   for (int i = 1; i <= 16; i++) {
-    int v = i * 16 - 1;
-    ledcWrite(LCD_BL, on ? v : 255 - v);
+    ledcWrite(LCD_BL, _blLevel * (on ? i : 16 - i) / 16);
     delay(on ? 9 : 5);
   }
 }
@@ -850,6 +861,92 @@ static void _drawWeatherScene(const Weather &w, float t) {
   }
 }
 
+static bool _isWet(WeatherIcon i) {
+  return i == WEATHER_DRIZZLE || i == WEATHER_RAIN || i == WEATHER_SNOW || i == WEATHER_STORM;
+}
+
+// The one change worth knowing: when it starts, or when it stops. Empty if neither.
+static void _rainHint(const Weather &w, char *dst, size_t len) {
+  dst[0] = 0;
+  bool wetNow = _isWet(w.icon);
+  for (int i = 0; i < w.hour_count; i++) {
+    const HourForecast &h = w.hours[i];
+    bool wet = _isWet(h.icon) && h.rain_pct >= 50;
+    if (!wetNow && wet) {
+      snprintf(dst, len, "%s likely around %02d:00", h.icon == WEATHER_SNOW ? "Snow" : "Rain", h.hour);
+      return;
+    }
+    if (wetNow && !_isWet(h.icon) && h.icon != WEATHER_UNKNOWN && h.rain_pct < 50) {
+      snprintf(dst, len, "Dry from around %02d:00", h.hour);
+      return;
+    }
+  }
+  if (wetNow && w.hour_count) snprintf(dst, len, "Staying wet for the next hours");
+}
+
+// Small still version of the weather picture, about 28x24 px.
+static void _drawMiniIcon(int cx, int cy, const HourForecast &h) {
+  switch (h.icon) {
+    case WEATHER_CLEAR:
+      if (h.is_night) _drawMoon(cx, cy, 8, 0.12f); else _wSun(cx, cy, 13, 0);
+      return;
+    case WEATHER_PARTLY:
+      if (h.is_night) _drawMoon(cx + 6, cy - 4, 6, 0.12f); else _gfx->fillCircle(cx + 6, cy - 4, 6, C_ACCENT);
+      _wCloud(cx - 2, cy + 5, 24, 10, C_CLOUD);
+      return;
+    case WEATHER_CLOUDY: _wCloud(cx, cy + 3, 28, 12, C_CLOUD); return;
+    case WEATHER_FOG:
+      for (int i = 0; i < 4; i++) _gfx->fillRect(cx - 12 + (i % 2) * 3, cy - 7 + i * 5, 22, 2, C_FOG);
+      return;
+    case WEATHER_UNKNOWN:
+      _gfx->setTextColor(C_DIM2); _gfx->setTextSize(2);
+      _gfx->setCursor(cx - 5, cy - 7); _gfx->print("?");
+      return;
+    default: break;
+  }
+  _wCloud(cx, cy - 1, 26, 11, h.icon == WEATHER_STORM ? C_DIM2 : C_CLOUD);
+  if (h.icon == WEATHER_STORM) { _wLightning(cx + 1, cy + 9, 8, 12); return; }
+  for (int i = -1; i <= 1; i++) {
+    int x = cx + i * 7;
+    if (h.icon == WEATHER_SNOW) _gfx->fillCircle(x, cy + 9 + (i & 1) * 2, 1, C_SNOW);
+    else {
+      int len = h.icon == WEATHER_RAIN ? 6 : 3;
+      _gfx->drawLine(x + 1, cy + 7, x - 1, cy + 7 + len, C_RAIN);
+      _gfx->drawLine(x + 2, cy + 7, x,     cy + 7 + len, C_RAIN);
+    }
+  }
+}
+
+static void _printCentred(int cx, int y, int size, uint16_t col, const char *s) {
+  _gfx->setTextColor(col);
+  _gfx->setTextSize(size);
+  _gfx->setCursor(cx - ((int)strlen(s) * 6 - 1) * size / 2, y);
+  _gfx->print(s);
+}
+
+// Bottom of the weather screen: one line on what changes, then the next hours side by side.
+static void _drawForecast(const Weather &w) {
+  if (!w.hour_count) return;
+  _gfx->drawLine(20, 364, SCREEN_W - 20, 364, C_BORDER);
+
+  char buf[40];
+  _rainHint(w, buf, sizeof(buf));
+  _printCentred(SCREEN_W / 2, 374, 1, buf[0] ? C_ACCENT : C_DIM3, buf[0] ? buf : "Next hours");
+
+  int colW = (SCREEN_W - 8) / w.hour_count;
+  for (int i = 0; i < w.hour_count; i++) {
+    const HourForecast &h = w.hours[i];
+    int cx = 4 + colW * i + colW / 2;
+    snprintf(buf, sizeof(buf), "%02d", h.hour);
+    _printCentred(cx, 392, 1, C_DIM3, buf);
+    _drawMiniIcon(cx, 418, h);
+    snprintf(buf, sizeof(buf), "%d", h.temp_c);
+    _printCentred(cx, 440, 2, C_TEXT, buf);
+    snprintf(buf, sizeof(buf), "%d%%", h.rain_pct);
+    _printCentred(cx, 462, 1, h.rain_pct >= 30 ? C_RAIN : C_DIM2, buf);
+  }
+}
+
 // Full weather screen, shown when no flights are overhead or when picked by swiping.
 // feedOk=false means we don't know what is overhead, so don't claim the area is clear.
 inline void renderWeather(const Weather &w, bool feedOk, int flightCount) {
@@ -938,16 +1035,7 @@ inline void renderWeather(const Weather &w, bool feedOk, int flightCount) {
   _gfx->setCursor((SCREEN_W - statsW) / 2, 344);
   _gfx->print(statsBuf);
 
-  // ── Separator + status ──────────────────────────────────────────────────
-  _gfx->drawLine(20, 364, SCREEN_W - 20, 364, C_BORDER);
-
-  _gfx->setTextColor(C_DIM2);
-  _gfx->setTextSize(1);
-  char updBuf[40];
-  snprintf(updBuf, sizeof(updBuf), "Checking for flights every 15s");
-  int updW = strlen(updBuf) * 6;
-  _gfx->setCursor((SCREEN_W - updW) / 2, 374);
-  _gfx->print(updBuf);
+  _drawForecast(w);
 
   _gfx->flush();
 }
