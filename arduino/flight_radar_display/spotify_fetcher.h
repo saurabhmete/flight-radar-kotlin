@@ -5,7 +5,7 @@ struct SpotifyTrack {
   char     title[64];
   char     artist[64];
   char     album[64];
-  char     art_url[192];
+  char     art_url[320];   // proxied through the backend
   uint32_t progress_ms;
   uint32_t duration_ms;
   bool     is_playing;

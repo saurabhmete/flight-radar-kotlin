@@ -386,14 +386,46 @@ html, body {
   opacity: 1;
 }
 
-/* Smooth appear when a card expands */
+/* Smooth appear when the user opens a card (not on every poll) */
 @keyframes card-in {
   from { opacity: 0; transform: translateY(5px); }
   to   { opacity: 1; transform: translateY(0); }
 }
 
-.card-slot .card {
+.card-slot--opened .card {
   animation: card-in 0.18s ease;
+}
+
+.look {
+  font-size: var(--fs-label);
+  color: var(--accent);
+}
+
+/* ── Idle: weather when nothing is overhead ─────── */
+.idle { grid-column: 1 / -1; }
+
+.weather {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 10px;
+  text-align: center;
+}
+
+.weather-icon { font-size: clamp(56px, 12vw, 104px); line-height: 1.1; }
+
+.weather-temp {
+  font-size: clamp(52px, 12vw, 104px);
+  font-weight: 600;
+  line-height: 1;
+  color: var(--accent);
+}
+
+.weather-cond { font-size: clamp(18px, 3vw, 28px); }
+.weather-meta { font-size: clamp(13px, 1.5vw, 16px); color: var(--text3); }
+
+@media (prefers-reduced-motion: reduce) {
+  .card-slot--opened .card { animation: none; }
 }
 
 /* ── Empty ──────────────────────────────────────── */

@@ -13,5 +13,9 @@ data class FlightState(
     val lon: Double?,
     val altitude: Double?,
     val velocity: Double?,
-    val trueTrack: Double?
+    val trueTrack: Double?,
+    /** m/s, positive = climbing. */
+    val verticalRate: Double? = null,
+    /** When the position was measured (epoch seconds). */
+    val positionEpoch: Long? = null
 )

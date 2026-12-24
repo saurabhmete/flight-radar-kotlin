@@ -19,6 +19,17 @@ struct Flight {
   float lat;
   float lon;
   float distance_km;
+  float vertical_rate;     // m/s, positive = climbing
+  float bearing;           // degrees from observer (0 = N, clockwise)
+  float elevation;         // degrees above the horizon; < 0 when backend doesn't send it
 };
 
+// Full scale of the mini radar, updated from the backend response.
+extern float radarRangeKm;
+
+// Wraps a remote image URL with the backend resize proxy so that it decodes at scale=1.
+
+void buildProxiedImageUrl(char *dst, size_t dstLen, const char *origUrl, int w, int h);
+
+// Returns the number of flights, or -1 when live data is unavailable (which is NOT an empty sky).
 int fetchFlights(Flight *out, int maxCount);

@@ -11,7 +11,10 @@ fun NearbyFlight.toDto(): NearbyFlightDto = NearbyFlightDto(
     lon = lon,
     velocity = velocity,
     trueTrack = trueTrack,
+    verticalRate = verticalRate,
     distanceKm = distanceKm,
+    bearingDeg = bearingDeg,
+    elevationDeg = elevationDeg,
 
     departure = departure,
     departureName = departureName,

@@ -1,6 +1,4 @@
-const OBSERVER_LAT = 51.505122562296975;
-const OBSERVER_LON = 7.466314232256936;
-const RADAR_MAX_KM = 40;
+const POLL_MS = 15000;
 
 const radarCanvas = document.getElementById('radar');
 const statusEl    = document.getElementById('status');
@@ -8,7 +6,10 @@ const flightsEl   = document.getElementById('flights');
 
 let lastFlights    = [];
 let currentRdrSize = 0;
-let expandedIdx    = 0; // which card is expanded (mobile/tablet only)
+let radarMaxKm     = 20;   // sent by the backend
+let expandedId     = null; // icao24 of the card the user opened (mobile/tablet); null = closest
+let weather        = null;
+let lastStatus     = 'ok';
 
 // ── Utils ───────────────────────────────────────────
 
@@ -22,13 +23,18 @@ function code(iata, icao) {
   return (iata && iata.trim()) || (icao && icao.trim()) || null;
 }
 
-function bearing(lat1, lon1, lat2, lon2) {
-  const f1 = lat1 * Math.PI / 180, f2 = lat2 * Math.PI / 180;
-  const dl = (lon2 - lon1) * Math.PI / 180;
-  return (Math.atan2(
-    Math.sin(dl) * Math.cos(f2),
-    Math.cos(f1) * Math.sin(f2) - Math.sin(f1) * Math.cos(f2) * Math.cos(dl)
-  ) * 180 / Math.PI + 360) % 360;
+const COMPASS = ['N','NNE','NE','ENE','E','ESE','SE','SSE','S','SSW','SW','WSW','W','WNW','NW','NNW'];
+function compass(deg) { return COMPASS[Math.round(deg / 22.5) % 16]; }
+
+// "Look NE · 32° up"
+function lookStr(f) {
+  return `Look ${compass(f.bearing_deg)} · ${Math.round(f.elevation_deg)}° up`;
+}
+
+// Below ~1.5 m/s (300 ft/min) counts as level flight.
+function climbStr(v) {
+  if (v == null || Math.abs(v) < 1.5) return '';
+  return v > 0 ? ' ↑' : ' ↓';
 }
 
 function esc(s) {
@@ -76,9 +82,9 @@ function drawRadar(flights) {
   ctx.fillRect(0, 0, s, s);
 
   // Range rings
-  [10, 20, 30, 40].forEach(km => {
+  [0.25, 0.5, 0.75, 1].forEach(frac => {
     ctx.beginPath();
-    ctx.arc(cx, cy, (km / RADAR_MAX_KM) * r, 0, Math.PI * 2);
+    ctx.arc(cx, cy, frac * r, 0, Math.PI * 2);
     ctx.strokeStyle = 'rgba(255,255,255,0.06)';
     ctx.setLineDash([2, 4]); ctx.lineWidth = 0.6; ctx.stroke();
     ctx.setLineDash([]);
@@ -110,8 +116,8 @@ function drawRadar(flights) {
 
   // Flights
   flights.forEach((f, i) => {
-    const b   = bearing(OBSERVER_LAT, OBSERVER_LON, f.lat, f.lon);
-    const fr  = Math.min((f.distance_km / RADAR_MAX_KM) * r, r - 9);
+    const b   = f.bearing_deg;
+    const fr  = Math.min((f.distance_km / radarMaxKm) * r, r - 9);
     const rad = b * Math.PI / 180;
     const fx  = cx + fr * Math.sin(rad);
     const fy  = cy - fr * Math.cos(rad);
@@ -151,7 +157,7 @@ function imgAttrs(f) {
 }
 
 function statsHtml(f) {
-  const parts = [ftStr(f.altitude), kmhStr(f.velocity), kmStr(f.distance_km)].filter(Boolean);
+  const parts = [f.altitude == null ? null : ftStr(f.altitude) + climbStr(f.vertical_rate), kmhStr(f.velocity), kmStr(f.distance_km)].filter(Boolean);
   return parts.map((p, i) =>
     `<span class="stat">${esc(p)}</span>${i < parts.length - 1 ? '<span class="stat-sep">·</span>' : ''}`
   ).join('');
@@ -194,6 +200,7 @@ function fullCard(f) {
         </div>` : ''}
       ` : ''}
       ${st ? `<div class="stats">${st}</div>` : ''}
+      <div class="look">${esc(lookStr(f))}</div>
     </div>
   </div>`;
 }
@@ -220,23 +227,61 @@ function compactCard(f) {
       </div>
       <div class="compact-bot">
         ${meta ? `<span class="compact-meta">${esc(meta)}</span>` : '<span></span>'}
-        ${ftStr(f.altitude) ? `<span class="compact-alt">${esc(ftStr(f.altitude))}</span>` : ''}
+        ${ftStr(f.altitude) ? `<span class="compact-alt">${esc(ftStr(f.altitude) + climbStr(f.vertical_rate))}</span>` : ''}
       </div>
     </div>
   </div>`;
 }
 
-function renderFlights(flights) {
+const WEATHER_ICONS = [
+  [[0, 1], '☀️', '🌙'], [[2], '⛅', '☁️'], [[3], '☁️', '☁️'], [[45, 48], '🌫️', '🌫️'],
+  [[51, 53, 55, 56, 57, 61, 63, 65, 66, 67, 80, 81, 82], '🌧️', '🌧️'],
+  [[71, 73, 75, 77, 85, 86], '🌨️', '🌨️'], [[95, 96, 99], '⛈️', '⛈️'],
+];
+const MOONS = ['🌑','🌒','🌓','🌔','🌕','🌖','🌗','🌘'];
+
+function weatherIcon(w) {
+  const hit = WEATHER_ICONS.find(([codes]) => codes.includes(w.code));
+  if (!hit) return '';
+  // On a clear night show the actual moon phase.
+  if (!w.is_day && hit[2] === '🌙') return MOONS[Math.round(w.moon_phase * 8) % 8];
+  return w.is_day ? hit[1] : hit[2];
+}
+
+// How likely you'd actually see a plane right now.
+function skyHint(w) {
+  if (w.cloud_cover >= 85) return 'Clouded over, planes will be hidden';
+  if (w.cloud_cover >= 50) return 'Patchy cloud, planes may be hidden';
+  return 'Clear view of the sky';
+}
+
+function weatherHtml(w) {
+  const sun = w.sunrise && w.sunset ? `Sun ${w.sunrise} – ${w.sunset}` : '';
+  return `<section class="weather">
+    <div class="weather-icon" aria-hidden="true">${weatherIcon(w)}</div>
+    <div class="weather-temp">${Math.round(w.temperature_c)}°</div>
+    <div class="weather-cond">${esc(w.condition)}</div>
+    <div class="weather-meta">Feels like ${Math.round(w.feels_like_c)}° · Wind ${Math.round(w.wind_kmh)} km/h · Humidity ${w.humidity}%</div>
+    <div class="weather-meta">${esc([skyHint(w), sun].filter(Boolean).join(' · '))}</div>
+  </section>`;
+}
+
+function renderEmpty(status) {
+  const msg = status === 'unavailable' ? 'Live flight data unavailable, retrying' : 'No flights overhead';
+  flightsEl.innerHTML = `<div class="idle"><div class="empty">${msg}</div>${weather ? weatherHtml(weather) : ''}</div>`;
+}
+
+function renderFlights(flights, status) {
   if (!flights.length) {
-    flightsEl.innerHTML = '<div class="empty">No flights overhead</div>';
+    renderEmpty(status);
     return;
   }
 
   if (isDesktop()) {
     flightsEl.innerHTML = flights.map(fullCard).join('');
   } else {
-    // Clamp expandedIdx in case flight count changed
-    if (expandedIdx >= flights.length) expandedIdx = 0;
+    // Follow the opened aircraft even when the order changes; fall back to the closest.
+    const expandedIdx = Math.max(0, flights.findIndex(f => f.icao24 === expandedId));
 
     flightsEl.innerHTML = flights.map((f, i) => {
       if (i === expandedIdx) {
@@ -251,8 +296,9 @@ function renderFlights(flights) {
       slot.addEventListener('click', () => {
         const idx = parseInt(slot.dataset.idx);
         if (idx !== expandedIdx) {
-          expandedIdx = idx;
-          renderFlights(lastFlights);
+          expandedId = flights[idx].icao24;
+          renderFlights(lastFlights, lastStatus);
+          flightsEl.children[idx]?.classList.add('card-slot--opened');
         }
       });
     });
@@ -270,20 +316,43 @@ function renderFlights(flights) {
 
 // ── Load & poll ─────────────────────────────────────
 
-async function load() {
+async function loadWeather() {
   try {
-    const res = await fetch('/api/flights/nearby?limit=3&max_distance_km=120');
+    const res = await fetch('/api/weather');
+    weather = res.ok ? await res.json() : null;
+  } catch { weather = null; }
+}
+
+let loading = false;
+
+async function load() {
+  if (loading) return; // a slow response must not pile up requests
+  loading = true;
+  const abort = new AbortController();
+  const timer = setTimeout(() => abort.abort(), 12000);
+  try {
+    const res = await fetch('/api/flights/nearby?limit=3', { signal: abort.signal });
     if (!res.ok) throw new Error(`HTTP ${res.status}`);
     const data = await res.json();
-    lastFlights = (data.flights || []).slice(0, 3);
+    lastFlights = data.flights || [];
+    lastStatus  = data.status || 'ok';
+    radarMaxKm  = data.radar_range_km || radarMaxKm;
+
+    if (!lastFlights.length) await loadWeather();
 
     drawRadar(lastFlights);
-    renderFlights(lastFlights);
+    renderFlights(lastFlights, lastStatus);
 
     const t = new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
-    statusEl.textContent = `${lastFlights.length} overhead · ${t}`;
+    statusEl.textContent =
+      lastStatus === 'unavailable' ? `no live data · ${t}` :
+      lastStatus === 'stale'       ? `${lastFlights.length} overhead · delayed · ${t}` :
+                                     `${lastFlights.length} overhead · ${t}`;
   } catch (e) {
-    statusEl.textContent = `error: ${e.message}`;
+    statusEl.textContent = `connection problem: ${e.message}`;
+  } finally {
+    clearTimeout(timer);
+    loading = false;
   }
 }
 
@@ -295,7 +364,7 @@ window.addEventListener('resize', () => {
   resizeTimer = setTimeout(() => {
     initRadar();
     drawRadar(lastFlights);
-    renderFlights(lastFlights);
+    renderFlights(lastFlights, lastStatus);
   }, 120);
 });
 
@@ -304,4 +373,6 @@ window.addEventListener('resize', () => {
 initRadar();
 drawRadar([]);
 load();
-setInterval(load, 15000);
+// Don't poll from background tabs; catch up as soon as the page is visible again.
+setInterval(() => { if (!document.hidden) load(); }, POLL_MS);
+document.addEventListener('visibilitychange', () => { if (!document.hidden) load(); });

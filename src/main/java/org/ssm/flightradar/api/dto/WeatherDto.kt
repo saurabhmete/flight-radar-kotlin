@@ -1,0 +1,20 @@
+package org.ssm.flightradar.api.dto
+
+import kotlinx.serialization.SerialName
+import kotlinx.serialization.Serializable
+
+@Serializable
+data class WeatherDto(
+    @SerialName("temperature_c") val temperatureC: Double,
+    @SerialName("feels_like_c") val feelsLikeC: Double,
+    val humidity: Int,
+    @SerialName("wind_kmh") val windKmh: Double,
+    @SerialName("cloud_cover") val cloudCover: Int,
+    val code: Int,
+    val condition: String,
+    @SerialName("is_day") val isDay: Boolean,
+    val sunrise: String?,
+    val sunset: String?,
+    @SerialName("moon_phase") val moonPhase: Double,
+    @SerialName("updated_at") val updatedAt: Long
+)

@@ -20,6 +20,10 @@
 #include "weather_fetcher.h"
 #include "spotify_fetcher.h"
 
+#ifndef TIMEZONE
+#define TIMEZONE "CET-1CEST,M3.5.0,M10.5.0/3"   // Germany; override in config.h
+#endif
+
 // ── State ─────────────────────────────────────────────────────────────────────
 static Weather       lastWeather        = {};
 static SpotifyTrack  lastTrack          = {};
@@ -32,6 +36,13 @@ static unsigned long lastProgressRender = 0;
 static const unsigned long WEATHER_TTL_MS    = 600000UL;  // 10 min
 static const unsigned long SPOTIFY_POLL_MS   =   5000UL;  //  5 s
 static const unsigned long PROGRESS_RENDER_MS =  1000UL;  //  1 s
+static const unsigned long FEED_GRACE_MS      = 60000UL;  // keep the last flights this long on errors
+static const unsigned long SPOTIFY_GRACE_MS   = 60000UL;  // same for the music screen
+static const unsigned long WIFI_REBOOT_MS     = 180000UL; // 3 min offline -> reboot
+
+static unsigned long lastFlightOk  = 0;
+static unsigned long lastSpotifyOk = 0;
+static unsigned long lastWifiOk    = 0;
 
 enum DisplayMode { MODE_FLIGHTS, MODE_WEATHER, MODE_MUSIC };
 static DisplayMode currentMode = MODE_FLIGHTS;
@@ -50,7 +61,7 @@ void setup() {
   wifiConnect(WIFI_SSID, WIFI_PASSWORD);
   showStatus("WiFi OK");
 
-  configTime(0, 0, "pool.ntp.org", "time.nist.gov");
+  configTzTime(TIMEZONE, "pool.ntp.org", "time.nist.gov");
   struct tm ti;
   for (int i = 0; i < 20 && !getLocalTime(&ti); i++) delay(500);
   Serial.printf("[boot] NTP %04d-%02d-%02d %02d:%02d\n",
@@ -65,10 +76,15 @@ void setup() {
 void loop() {
   unsigned long now = millis();
 
+  // The WiFi stack reconnects by itself; reboot only if it hasn't managed to for a while.
+  if (WiFi.status() == WL_CONNECTED) lastWifiOk = now;
+  else if (now - lastWifiOk >= WIFI_REBOOT_MS) ESP.restart();
+
   // Spotify poll every 5 s
   if (now - lastSpotifyFetch >= SPOTIFY_POLL_MS) {
     lastSpotifyFetch = now;
-    fetchNowPlaying(lastTrack);
+    if (fetchNowPlaying(lastTrack)) lastSpotifyOk = now;
+    else if (now - lastSpotifyOk >= SPOTIFY_GRACE_MS) lastTrack.valid = false;
   }
 
   // Music screen when Spotify is active
@@ -100,12 +116,17 @@ void loop() {
     lastFlightFetch = 0;
   }
 
-  // Flights / weather every 15 s
-  if (now - lastFlightFetch >= FETCH_INTERVAL_MS) {
+  // Flights / weather every 15 s (0 = fetch right away)
+  if (lastFlightFetch == 0 || now - lastFlightFetch >= FETCH_INTERVAL_MS) {
     lastFlightFetch = now;
 
     Flight flights[MAX_FLIGHTS];
     int count = fetchFlights(flights, MAX_FLIGHTS);
+
+    if (count >= 0) lastFlightOk = now;
+    // Brief hiccup: leave the current flights on screen.
+    if (count < 0 && currentMode == MODE_FLIGHTS && lastFlightOk != 0 &&
+        now - lastFlightOk < FEED_GRACE_MS) return;
 
     if (count > 0) {
       currentMode = MODE_FLIGHTS;
@@ -113,11 +134,10 @@ void loop() {
     } else {
       bool stale = !lastWeather.valid || (now - lastWeatherFetch) >= WEATHER_TTL_MS;
       if (stale) {
-        fetchWeather(lastWeather);
-        lastWeatherFetch = now;
+        if (fetchWeather(lastWeather)) lastWeatherFetch = now;
       }
       currentMode = MODE_WEATHER;
-      renderWeather(lastWeather);
+      renderWeather(lastWeather, count >= 0);
     }
   }
 }

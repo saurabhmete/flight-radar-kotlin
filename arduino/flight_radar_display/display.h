@@ -89,10 +89,35 @@ static int _jpegCb(JPEGDRAW *d) {
   return 1;
 }
 
-// Fetch JPEG from url and draw it centred in box (x,y,maxW,maxH).
+// The last decoded image stays in _imgBuf (PSRAM), so a plane that is still overhead on the
+// next refresh is redrawn instantly instead of being downloaded and decoded again.
+static char _imgUrl[320] = {};
+
+static bool _imageCached(const char *url) {
+  return _imgBuf && strcmp(url, _imgUrl) == 0;
+}
+
+static bool _loadImage(const char *url, int maxW, int maxH);
+
+// Draw the JPEG at url centred in box (x,y,maxW,maxH), downloading it only if needed.
 // Returns true on success. Uses ps_malloc — requires PSRAM.
 static bool _drawImageFromUrl(const char *url, int x, int y, int maxW, int maxH) {
   if (!url || !url[0]) return false;
+  if (!_imageCached(url) && !_loadImage(url, maxW, maxH)) return false;
+
+  int w = min(_imgBufW, maxW), h = min(_imgBufH, maxH);
+  int dstX = x + (maxW - w) / 2;
+  for (int row = 0; row < h; row++)
+    for (int col = 0; col < w; col++)
+      _gfx->writePixel(dstX + col, y + row, _imgBuf[row * _imgBufW + col]);
+  return true;
+}
+
+// Download and decode into _imgBuf, replacing the previous image.
+static bool _loadImage(const char *url, int maxW, int maxH) {
+  free(_imgBuf);
+  _imgBuf = nullptr;
+  _imgUrl[0] = 0;
 
   // Use WiFiClientSecure for HTTPS image URLs (Spotify CDN), plain for HTTP
   bool isHttps = strncmp(url, "https://", 8) == 0;
@@ -154,9 +179,10 @@ static bool _drawImageFromUrl(const char *url, int x, int y, int maxW, int maxH)
   }
   memset(_imgBuf, 0, _imgBufW * _imgBufH * sizeof(uint16_t));
 
-  _jpeg.decode(0, 0, flags);
+  bool decoded = _jpeg.decode(0, 0, flags);
   _jpeg.close();
   free(buf);
+  if (!decoded) { free(_imgBuf); _imgBuf = nullptr; return false; }
 
   // JPEGDEC produces fully-saturated green (R<4, G>48, B<4) artifacts in some
   // decoded pixels. Real image greens always contain red/blue. Replace with
@@ -167,13 +193,7 @@ static bool _drawImageFromUrl(const char *url, int x, int y, int maxW, int maxH)
       _imgBuf[i] = (i > 0) ? _imgBuf[i - 1] : 0x0000;
   }
 
-  int dstX = x + max(0, (maxW - _imgBufW) / 2);
-  for (int row = 0; row < _imgBufH; row++)
-    for (int col = 0; col < _imgBufW; col++)
-      _gfx->writePixel(dstX + col, y + row, _imgBuf[row * _imgBufW + col]);
-
-  free(_imgBuf);
-  _imgBuf = nullptr;
+  strncpy(_imgUrl, url, sizeof(_imgUrl) - 1);
   return true;
 }
 
@@ -216,14 +236,16 @@ static void deAccent(char *dst, const char *src, size_t dstSize) {
   dst[di] = 0;
 }
 
-// Bearing from observer to a flight (degrees, 0=N clockwise)
-static float _bearing(float lat1, float lon1, float lat2, float lon2) {
-  float dLon = (lon2 - lon1) * M_PI / 180.0f;
-  float lat1r = lat1 * M_PI / 180.0f;
-  float lat2r = lat2 * M_PI / 180.0f;
-  float y = sinf(dLon) * cosf(lat2r);
-  float x = cosf(lat1r) * sinf(lat2r) - sinf(lat1r) * cosf(lat2r) * cosf(dLon);
-  return fmodf(atan2f(y, x) * 180.0f / M_PI + 360.0f, 360.0f);
+static const char *_compass(float deg) {
+  static const char *names[] = {"N","NNE","NE","ENE","E","ESE","SE","SSE",
+                                "S","SSW","SW","WSW","W","WNW","NW","NNW"};
+  return names[((int)roundf(deg / 22.5f) % 16 + 16) % 16];
+}
+
+// "HH:MM" local time, or "--:--" before the first NTP sync.
+static void _clockStr(char *dst, size_t len) {
+  struct tm ti;
+  if (!getLocalTime(&ti, 0) || !strftime(dst, len, "%H:%M", &ti)) snprintf(dst, len, "--:--");
 }
 
 // Draw an "AMS ─────→ JFK" route row at (x,y) with total content width w
@@ -261,11 +283,8 @@ static void _drawRadar(int cx, int cy, int r, const Flight *f, int count) {
   _gfx->fillCircle(cx, cy, r, 0x0841);
   _gfx->drawCircle(cx, cy, r, C_BORDER);
 
-  // Concentric range rings (10, 20, 30, 40 km)
-  for (int km = 10; km <= 40; km += 10) {
-    int pr = (int)((float)km / RADAR_MAX_KM * r);
-    _gfx->drawCircle(cx, cy, pr, C_BORDER);
-  }
+  // Range rings at 1/4, 1/2 and 3/4 of full scale
+  for (int q = 1; q <= 3; q++) _gfx->drawCircle(cx, cy, r * q / 4, C_BORDER);
 
   // Cross-hairs
   _gfx->drawLine(cx - r, cy, cx + r, cy, C_BORDER);
@@ -273,9 +292,8 @@ static void _drawRadar(int cx, int cy, int r, const Flight *f, int count) {
 
   // Flight dots
   for (int i = 0; i < count; i++) {
-    float b   = _bearing(OBSERVER_LAT, OBSERVER_LON, f[i].lat, f[i].lon);
-    float fr  = fminf((f[i].distance_km / RADAR_MAX_KM) * r, r - 3.0f);
-    float rad = b * M_PI / 180.0f;
+    float fr  = fminf((f[i].distance_km / radarRangeKm) * r, r - 3.0f);
+    float rad = f[i].bearing * M_PI / 180.0f;
     int fx = cx + (int)(fr * sinf(rad));
     int fy = cy - (int)(fr * cosf(rad));
     uint16_t c = (i == 0) ? C_ACCENT : C_DIM3;
@@ -329,10 +347,9 @@ static void _drawPrimaryCard(const Flight &f) {
   // ── Aircraft image (top of card) ─────────────────────────────────────────
   bool hasImage = false;
   if (f.image_url[0]) {
-    // Dark placeholder while loading
     _gfx->fillRect(cx + 1, cy + 1, cw - 2, IMAGE_H - 1, 0x0841);
-    // Flush so user sees the placeholder before we block on HTTP
-    _gfx->flush();
+    // Show the placeholder before we block on HTTP (not needed for a cached image)
+    if (!_imageCached(f.image_url)) _gfx->flush();
     hasImage = _drawImageFromUrl(f.image_url, cx + 1, cy + 1, cw - 2, IMAGE_H - 1);
     if (!hasImage) {
       // Draw aircraft type text as fallback inside placeholder
@@ -379,7 +396,6 @@ static void _drawPrimaryCard(const Flight &f) {
     _gfx->setTextColor(C_DIM3);
     _gfx->setTextSize(1);
     char op[40]; deAccent(op, f.operator_name, sizeof(op));
-    op[pw / 6] = 0;
     _gfx->setCursor(px, y);
     _gfx->print(op);
     y += 10;
@@ -428,14 +444,15 @@ static void _drawPrimaryCard(const Flight &f) {
   _gfx->print(stats);
   y += 12;
 
-  // ── Heading (if available) ────────────────────────────────────────────────
-  if (f.heading > 0.5f) {
-    _gfx->setTextColor(C_DIM2);
+  // ── Where to look ─────────────────────────────────────────────────────────
+  if (f.elevation >= 0) {
+    _gfx->setTextColor(C_ACCENT);
     _gfx->setTextSize(1);
     _gfx->setCursor(px, y);
-    char hdg[24];
-    snprintf(hdg, sizeof(hdg), "hdg %.0fdeg | FL%d", f.heading, altFt / 100);
-    _gfx->print(hdg);
+    const char *trend = f.vertical_rate > 1.5f ? " | climbing" : f.vertical_rate < -1.5f ? " | descending" : "";
+    char look[48];
+    snprintf(look, sizeof(look), "Look %s | %.0fdeg up%s", _compass(f.bearing), f.elevation, trend);
+    _gfx->print(look);
   }
 }
 
@@ -464,7 +481,6 @@ static void _drawCompactCard(const Flight &f, int cardY) {
     _gfx->setTextColor(C_ACCENT);
     _gfx->setTextSize(1);
     char route[14];
-    snprintf(route, sizeof(route), "%s \x10 %s", f.origin, f.destination);  // \x10 = ▶ in some fonts, fallback to >
     snprintf(route, sizeof(route), "%s > %s", f.origin, f.destination);
     _gfx->setCursor(px + csW + 6, y + 4);
     _gfx->print(route);
@@ -523,12 +539,9 @@ inline void renderFlights(const Flight *flights, int count) {
   _gfx->print("F L I G H T  R A D A R");
 
   // Status line
-  char statusLine[40];
-  if (count > 0) {
-    snprintf(statusLine, sizeof(statusLine), "%d overhead | upd %lus", count, millis() / 1000);
-  } else {
-    snprintf(statusLine, sizeof(statusLine), "no flights | upd %lus", millis() / 1000);
-  }
+  char statusLine[40], clock[8];
+  _clockStr(clock, sizeof(clock));
+  snprintf(statusLine, sizeof(statusLine), "%d overhead | %s", count, clock);
   _gfx->setTextColor(C_DIM2);
   _gfx->setCursor(8, 24);
   _gfx->print(statusLine);
@@ -699,8 +712,9 @@ static void _drawWeatherIcon(int cx, int cy, int r, WeatherIcon icon) {
   }
 }
 
-// Full weather screen rendered when no flights are overhead
-inline void renderWeather(const Weather &w) {
+// Full weather screen rendered when no flights are overhead.
+// feedOk=false means we don't know what is overhead, so don't claim the area is clear.
+inline void renderWeather(const Weather &w, bool feedOk) {
   _gfx->fillScreen(C_BG);
 
   // ── Header (same as flight screen) ─────────────────────────────────────
@@ -711,7 +725,10 @@ inline void renderWeather(const Weather &w) {
 
   _gfx->setTextColor(C_DIM2);
   _gfx->setCursor(8, 24);
-  _gfx->print("no flights | area clear");
+  char statusLine[40], clock[8];
+  _clockStr(clock, sizeof(clock));
+  snprintf(statusLine, sizeof(statusLine), "%s | %s", feedOk ? "no flights" : "flight data offline", clock);
+  _gfx->print(statusLine);
 
   // Moon phase in top-right when it's night (mirrors radar position on flight screen)
   if (w.is_night) _drawMoon(280, 34, 20, w.moon_phase);
@@ -823,9 +840,9 @@ static void _musicDrawProgress(const SpotifyTrack &t) {
   }
   _gfx->fillRect(MUSIC_BAR_X, 409, MUSIC_BAR_W, 8, C_BG);
   _gfx->setTextColor(C_DIM3); _gfx->setTextSize(1);
-  char tL[8], tT[8];
-  snprintf(tL, sizeof(tL), "%d:%02d", t.progress_ms/60000, (t.progress_ms/1000)%60);
-  snprintf(tT, sizeof(tT), "%d:%02d", t.duration_ms/60000, (t.duration_ms/1000)%60);
+  char tL[12], tT[12];
+  snprintf(tL, sizeof(tL), "%u:%02u", (unsigned)(t.progress_ms/60000), (unsigned)((t.progress_ms/1000)%60));
+  snprintf(tT, sizeof(tT), "%u:%02u", (unsigned)(t.duration_ms/60000), (unsigned)((t.duration_ms/1000)%60));
   _gfx->setCursor(MUSIC_BAR_X, 409); _gfx->print(tL);
   _gfx->setCursor(MUSIC_BAR_X + MUSIC_BAR_W - (int)strlen(tT)*6, 409); _gfx->print(tT);
 }
@@ -843,27 +860,27 @@ inline void renderMusic(const SpotifyTrack &t) {
   // ── Album art (full width, 280px tall) ─────────────────────────────────
   _gfx->fillRect(0, MUSIC_ART_Y, SCREEN_W, MUSIC_ART_H, 0x0841);
   if (t.art_url[0]) {
-    _gfx->flush();
+    if (!_imageCached(t.art_url)) _gfx->flush();
     _drawImageFromUrl(t.art_url, 0, MUSIC_ART_Y, SCREEN_W, MUSIC_ART_H);
   }
 
   // ── Song title (SIZE 2, centred) ────────────────────────────────────────
   _gfx->setTextColor(C_TEXT); _gfx->setTextSize(2);
-  char title[27]; truncate(title, t.title, 26);
+  char title[27]; deAccent(title, t.title, sizeof(title));
   int titleW = strlen(title) * 12;
   _gfx->setCursor(max(0, (SCREEN_W - titleW) / 2), 346);
   _gfx->print(title);
 
   // ── Artist (SIZE 1, centred) ────────────────────────────────────────────
   _gfx->setTextColor(C_DIM2); _gfx->setTextSize(1);
-  char artist[50]; truncate(artist, t.artist, 49);
+  char artist[50]; deAccent(artist, t.artist, sizeof(artist));
   int artistW = strlen(artist) * 6;
   _gfx->setCursor(max(0, (SCREEN_W - artistW) / 2), 368);
   _gfx->print(artist);
 
   // ── Album (SIZE 1, dim, centred) ───────────────────────────────────────
   _gfx->setTextColor(C_DIM3); _gfx->setTextSize(1);
-  char album[50]; truncate(album, t.album, 49);
+  char album[50]; deAccent(album, t.album, sizeof(album));
   int albumW = strlen(album) * 6;
   _gfx->setCursor(max(0, (SCREEN_W - albumW) / 2), 382);
   _gfx->print(album);

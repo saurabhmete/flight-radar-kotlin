@@ -1,20 +1,29 @@
 package org.ssm.flightradar.service
 
-import io.ktor.client.*
-import io.ktor.client.engine.cio.*
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.TimeoutCancellationException
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withTimeout
 import org.slf4j.LoggerFactory
 import org.ssm.flightradar.config.AppConfig
 import org.ssm.flightradar.datasource.AeroApiClient
 import org.ssm.flightradar.datasource.FlightWallCdnClient
 import org.ssm.flightradar.domain.AircraftImageType
 import org.ssm.flightradar.domain.NearbyFlight
+import org.ssm.flightradar.persistence.FlightCacheDocument
 import org.ssm.flightradar.persistence.FlightCacheRepository
 import org.ssm.flightradar.service.enrichment.AircraftImageResolver
+import org.ssm.flightradar.service.enrichment.Lookup
+import org.ssm.flightradar.service.enrichment.NameLookup
+import org.ssm.flightradar.service.enrichment.PhotoLookup
+import org.ssm.flightradar.service.enrichment.RouteLookup
 import org.ssm.flightradar.service.timeout.TimeoutRunner
 import org.ssm.flightradar.util.AirportLookupService
 import java.time.Instant
 import java.time.ZoneOffset
 import java.time.format.DateTimeFormatter
+import java.util.concurrent.ConcurrentHashMap
 
 /**
  * Best-effort enrichment executed during request handling.
@@ -28,16 +37,19 @@ import java.time.format.DateTimeFormatter
 class FlightEnrichmentService(
     private val config: AppConfig,
     private val cache: FlightCacheRepository,
-    private val airportLookup: AirportLookupService
+    private val airportLookup: AirportLookupService,
+    private val aeroApi: RouteLookup = AeroApiClient(config),
+    private val cdn: NameLookup = FlightWallCdnClient(config),
+    private val photos: PhotoLookup = AircraftImageResolver()
 ) {
 
     private val log = LoggerFactory.getLogger(FlightEnrichmentService::class.java)
 
-    private val httpClient = HttpClient(CIO)
+    // Two screens asking about the same new flight must not both pay for a lookup.
+    private val locks = Array(16) { Mutex() }
 
-    private val aeroApi = AeroApiClient(config)
-    private val cdn = FlightWallCdnClient(config)
-    private val imageResolver = AircraftImageResolver(httpClient)
+    // icao24 -> epoch until which we don't ask for a photo again.
+    private val noPhotoUntil = ConcurrentHashMap<String, Long>()
 
     private val aeroTimeoutMs = 3000L
     private val utcDateFormatter = DateTimeFormatter.ISO_LOCAL_DATE.withZone(ZoneOffset.UTC)
@@ -45,12 +57,30 @@ class FlightEnrichmentService(
     suspend fun enrich(base: NearbyFlight, nowEpoch: Long): NearbyFlight {
         // Always normalize callsign: OpenSky may contain padded spaces etc.
         val cleanCallsign = base.callsign.trim().uppercase()
+        return locks[Math.floorMod(cleanCallsign.hashCode(), locks.size)].withLock {
+            enrichLocked(base, nowEpoch, cleanCallsign)
+        }
+    }
 
-        // Ensure doc exists
-        cache.upsertObservation(cleanCallsign, base.icao24, nowEpoch)
+    /** The database is only a cache: if it is down, show the flight without the extras. */
+    private suspend fun <T> db(what: String, block: suspend () -> T): Result<T> = try {
+        Result.success(withTimeout(DB_TIMEOUT_MS) { block() })
+    } catch (e: TimeoutCancellationException) {
+        log.warn("Cache {} timed out", what)
+        Result.failure(e)
+    } catch (e: CancellationException) {
+        throw e
+    } catch (e: Exception) {
+        log.warn("Cache {} failed: {}", what, e.message)
+        Result.failure(e)
+    }
 
-        // IMPORTANT: use clean callsign consistently (otherwise cache miss)
-        val cached = cache.getCachedFlight(cleanCallsign)
+    private suspend fun enrichLocked(base: NearbyFlight, nowEpoch: Long, cleanCallsign: String): NearbyFlight {
+        val cacheRead = db("read") {
+            cache.upsertObservation(cleanCallsign, base.icao24, nowEpoch)
+            cache.getCachedFlight(cleanCallsign)
+        }
+        val cached = cacheRead.getOrNull()
 
         var enriched = base.copy(callsign = cleanCallsign)
 
@@ -69,7 +99,10 @@ class FlightEnrichmentService(
             val cachedImageUrl = cached.aircraftImageUrl
             val cachedImageType = cached.aircraftImageType
 
-            if (!cachedImageUrl.isNullOrBlank() && cachedImageType != null) {
+            // The same callsign is flown by a different aircraft each day; only reuse the photo
+            // if it shows this one.
+            val sameAircraft = cached.icao24.equals(base.icao24, ignoreCase = true)
+            if (sameAircraft && !cachedImageUrl.isNullOrBlank() && cachedImageType != null) {
                 val typeEnum = runCatching { AircraftImageType.valueOf(cachedImageType) }.getOrNull()
                 enriched = enriched.copy(
                     aircraftImageUrl = cachedImageUrl,
@@ -82,13 +115,16 @@ class FlightEnrichmentService(
         enriched = maybeEnrichOperatorNameFromCdn(enriched, cached, cleanCallsign)
 
         // 3) If route missing, try AeroAPI (paid) within budget and negative-cache
-        enriched = maybeEnrichFromAeroApi(enriched, cached, nowEpoch, cleanCallsign)
+        //    Without the cache we can't see past attempts, so don't risk paying twice.
+        if (cacheRead.isSuccess) {
+            enriched = maybeEnrichFromAeroApi(enriched, cached, nowEpoch, cleanCallsign)
+        }
 
         // 3.5) Airport IATA + name lookup (local JSON, free)
         enriched = applyAirportLookup(enriched)
 
         // 4) Aircraft image (cheap)
-        enriched = maybeEnrichAircraftImage(enriched, cleanCallsign)
+        enriched = maybeEnrichAircraftImage(enriched, cleanCallsign, nowEpoch)
 
         return enriched
     }
@@ -117,7 +153,7 @@ class FlightEnrichmentService(
 
     private suspend fun maybeEnrichOperatorNameFromCdn(
         flight: NearbyFlight,
-        cached: org.ssm.flightradar.persistence.FlightCacheDocument?,
+        cached: FlightCacheDocument?,
         cleanCallsign: String
     ): NearbyFlight {
         if (!flight.operatorName.isNullOrBlank()) return flight
@@ -131,7 +167,7 @@ class FlightEnrichmentService(
 
         if (name.isNullOrBlank()) return flight.copy(operatorIcao = operatorIcao)
 
-        runCatching {
+        db("enrichment write") {
             cache.updateEnrichment(
                 callsign = cleanCallsign,
                 departureIcao = null,
@@ -152,7 +188,7 @@ class FlightEnrichmentService(
 
     private suspend fun maybeEnrichFromAeroApi(
         flight: NearbyFlight,
-        cached: org.ssm.flightradar.persistence.FlightCacheDocument?,
+        cached: FlightCacheDocument?,
         nowEpoch: Long,
         cleanCallsign: String
     ): NearbyFlight {
@@ -160,10 +196,10 @@ class FlightEnrichmentService(
         if (alreadyHasRoute) return flight
 
         // Don't waste AeroAPI budget on GA/private registrations.
-        val looksLikeAirline = cleanCallsign.length >= 4
-            && cleanCallsign.take(3).all { it.isLetter() }
-            && cleanCallsign[3].isDigit()
-        if (!looksLikeAirline) return flight
+        if (!FlightService.isAirlineCallsign(cleanCallsign)) return flight
+
+        // No key: return before an attempt is recorded, so adding a key later just works.
+        if (config.aeroApiKey.isBlank()) return flight
 
         // Cooldown gate first: don't retry while we're still in the negative-cache window.
         val notFoundUntil = cached?.aeroApiNotFoundUntilEpoch
@@ -183,40 +219,43 @@ class FlightEnrichmentService(
 
         val utcDate = utcDateFormatter.format(Instant.ofEpochSecond(nowEpoch))
 
-        val hasBudget = runCatching {
+        val hasBudget = db("budget check") {
             cache.tryAcquireAeroApiSlot(utcDate, config.maxAeroApiCallsPerDay)
-        }.getOrElse {
-            log.warn("AeroAPI slot acquisition failed (treat as no-budget) date={}", utcDate, it)
-            false
-        }
+        }.getOrDefault(false)
 
         if (!hasBudget) {
             log.info("AeroAPI skipped {} — daily budget exhausted", cleanCallsign)
             return flight
         }
 
-        val info = TimeoutRunner.run(aeroTimeoutMs) {
+        val result = TimeoutRunner.run(aeroTimeoutMs) {
             aeroApi.fetchFlightInfo(cleanCallsign)
-        }
+        } ?: Lookup.Failed
 
-        if (info == null) {
-            // Negative cache
-            runCatching {
-                cache.updateEnrichment(
-                    callsign = cleanCallsign,
-                    departureIcao = null,
-                    arrivalIcao = null,
-                    operatorIcao = null,
-                    aircraftTypeIcao = null,
-                    operatorName = null,
-                    aircraftNameShort = null,
-                    aircraftNameFull = null,
-                    aeroApiCheckedAtEpoch = nowEpoch,
-                    aeroApiNotFoundUntilEpoch = nowEpoch + config.aeroApiNegativeCacheSeconds,
-                    aeroApiAttemptCountDelta = 1
-                )
+        val info = when (result) {
+            is Lookup.Found -> result.value
+            else -> {
+                // "Unknown flight" uses up an attempt and waits for hours. A timeout or 5xx says
+                // nothing about the flight, so it only waits briefly (the daily cap still applies).
+                val notFound = result == Lookup.NotFound
+                val wait = if (notFound) config.aeroApiNegativeCacheSeconds else AERO_RETRY_SECONDS
+                db("negative cache write") {
+                    cache.updateEnrichment(
+                        callsign = cleanCallsign,
+                        departureIcao = null,
+                        arrivalIcao = null,
+                        operatorIcao = null,
+                        aircraftTypeIcao = null,
+                        operatorName = null,
+                        aircraftNameShort = null,
+                        aircraftNameFull = null,
+                        aeroApiCheckedAtEpoch = nowEpoch,
+                        aeroApiNotFoundUntilEpoch = nowEpoch + wait,
+                        aeroApiAttemptCountDelta = if (notFound) 1 else 0
+                    )
+                }
+                return flight
             }
-            return flight
         }
 
         val operatorName = info.operatorIcao?.let { code ->
@@ -227,7 +266,7 @@ class FlightEnrichmentService(
             TimeoutRunner.run(250L) { cdn.lookupAircraftNames(t) }
         } ?: (null to null)
 
-        runCatching {
+        db("enrichment write") {
             cache.updateEnrichment(
                 callsign = cleanCallsign,
                 departureIcao = info.originIcao,
@@ -256,31 +295,32 @@ class FlightEnrichmentService(
 
     private suspend fun maybeEnrichAircraftImage(
         flight: NearbyFlight,
-        cleanCallsign: String
+        cleanCallsign: String,
+        nowEpoch: Long
     ): NearbyFlight {
         if (flight.aircraftImageType == AircraftImageType.EXACT) return flight
 
-        val resolvedUrl = TimeoutRunner.run(600L) {
-            imageResolver.resolveByIcao24(flight.icao24)
-        }
-
-        val finalUrl = resolvedUrl ?: "/static/aircraft/plane.svg"
-        val finalType = if (resolvedUrl != null) AircraftImageType.EXACT else AircraftImageType.SILHOUETTE
-
-        runCatching {
-            cache.updateAircraftImage(
-                callsign = cleanCallsign,
-                aircraftImageUrl = finalUrl,
-                aircraftImageType = finalType
-            )
-        }.onFailure {
-            log.debug("Failed to update aircraft image cache for {}", cleanCallsign, it)
-        }
-
-        return flight.copy(
-            aircraftImageUrl = finalUrl,
-            aircraftImageType = finalType
+        val silhouette = flight.copy(
+            aircraftImageUrl = "/static/aircraft/plane.svg",
+            aircraftImageType = AircraftImageType.SILHOUETTE
         )
+        if (nowEpoch < (noPhotoUntil[flight.icao24] ?: 0L)) return silhouette
+
+        val result = TimeoutRunner.run(PHOTO_TIMEOUT_MS) {
+            photos.resolveByIcao24(flight.icao24)
+        } ?: Lookup.Failed
+
+        if (result !is Lookup.Found) {
+            if (noPhotoUntil.size > 1000) noPhotoUntil.values.removeIf { it <= nowEpoch }
+            noPhotoUntil[flight.icao24] =
+                nowEpoch + if (result == Lookup.NotFound) NO_PHOTO_SECONDS else PHOTO_RETRY_SECONDS
+            return silhouette
+        }
+
+        db("image write") {
+            cache.updateAircraftImage(cleanCallsign, flight.icao24, result.value, AircraftImageType.EXACT)
+        }
+        return flight.copy(aircraftImageUrl = result.value, aircraftImageType = AircraftImageType.EXACT)
     }
 
     private fun deriveOperatorIcaoCandidate(callsign: String): String? {
@@ -288,5 +328,13 @@ class FlightEnrichmentService(
         if (cs.length < 3) return null
         val prefix = cs.take(3)
         return if (prefix.all { it in 'A'..'Z' }) prefix else null
+    }
+
+    private companion object {
+        const val DB_TIMEOUT_MS = 2_000L
+        const val AERO_RETRY_SECONDS = 600L
+        const val PHOTO_TIMEOUT_MS = 1_500L
+        const val PHOTO_RETRY_SECONDS = 60L
+        const val NO_PHOTO_SECONDS = 86_400L
     }
 }

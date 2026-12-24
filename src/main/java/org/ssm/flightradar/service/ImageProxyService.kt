@@ -1,31 +1,40 @@
 package org.ssm.flightradar.service
 
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import org.slf4j.LoggerFactory
 import java.awt.RenderingHints
 import java.awt.image.BufferedImage
+import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.net.HttpURLConnection
+import java.net.URI
 import java.net.URL
-import java.net.URLDecoder
+import java.nio.file.Files
+import java.nio.file.StandardCopyOption
 import java.security.MessageDigest
 import javax.imageio.IIOImage
 import javax.imageio.ImageIO
 import javax.imageio.ImageWriteParam
 
 /**
- * Fetches a remote image, resizes it to fit within (w,h), re-encodes as a small JPEG,
+ * Fetches a remote image, resizes it to fill (w,h), re-encodes as a small JPEG,
  * and disk-caches the result. Used by the ESP32 display so it can decode JPEGs at
  * scale=1 (JPEGDEC's scaled modes produce coloured-line artifacts at MCU boundaries).
+ *
+ * The endpoint is publicly reachable, so hosts, download size, image dimensions and
+ * disk usage are all bounded.
  */
-class ImageProxyService(cacheDirPath: String = System.getProperty("java.io.tmpdir") + "/flight-radar-img") {
+class ImageProxyService(
+    cacheDirPath: String = System.getProperty("java.io.tmpdir") + "/flight-radar-img",
+    private val maxCacheFiles: Int = 500
+) {
 
     private val log = LoggerFactory.getLogger(ImageProxyService::class.java)
     private val cacheDir = File(cacheDirPath).apply { mkdirs() }
 
-    // Hosts we're willing to proxy. Keeps the endpoint from becoming an open redirect/SSRF.
-    // planespotters serves photos from t.plnspttrs.net (BunnyCDN) — the rest are
-    // kept in case the resolver ever switches CDNs / hosts.
+    // planespotters serves photos from t.plnspttrs.net; Spotify album art lives on i.scdn.co.
     private val allowedHostSuffixes = listOf(
         "plnspttrs.net",
         "planespotters.net",
@@ -33,60 +42,88 @@ class ImageProxyService(cacheDirPath: String = System.getProperty("java.io.tmpdi
         "scdn.co"
     )
 
-    data class Result(val bytes: ByteArray, val contentType: String = "image/jpeg")
-
-    fun fetch(rawUrl: String, w: Int, h: Int): Result? {
-        val decoded = try { URLDecoder.decode(rawUrl, Charsets.UTF_8) } catch (_: Exception) { rawUrl }
-        val parsed = try { URL(decoded) } catch (_: Exception) { return null }
-        if (parsed.protocol !in setOf("http", "https")) return null
-        val host = parsed.host.lowercase()
-        if (allowedHostSuffixes.none { host == it || host.endsWith(".$it") }) {
-            log.warn("[img-proxy] reject host {}", host)
-            return null
+    /** @param url already percent-decoded. Returns JPEG bytes, or null if unavailable or not allowed. */
+    suspend fun fetch(url: String, w: Int, h: Int): ByteArray? = withContext(Dispatchers.IO) {
+        val parsed = parseAllowed(url) ?: run {
+            log.warn("[img-proxy] rejected url")
+            return@withContext null
         }
         val tw = w.coerceIn(16, 1024)
         val th = h.coerceIn(16, 1024)
 
-        val key = sha256("${decoded}|${tw}x${th}")
-        val cached = File(cacheDir, "$key.jpg")
-        if (cached.exists() && cached.length() > 0) {
-            return Result(cached.readBytes())
+        val cached = File(cacheDir, sha256("$url|${tw}x$th") + ".jpg")
+        if (cached.length() > 0) {
+            cached.setLastModified(System.currentTimeMillis()) // keep recently used files on prune
+            runCatching { return@withContext cached.readBytes() }
         }
 
-        val src = downloadImage(parsed) ?: return null
-        val resized = resize(src, tw, th)
-        val jpeg = encodeJpeg(resized, 0.85f)
-        try { cached.writeBytes(jpeg) } catch (e: Exception) { log.warn("[img-proxy] cache write failed: {}", e.message) }
-        return Result(jpeg)
-    }
-
-    private fun downloadImage(url: URL): BufferedImage? {
-        val conn = (url.openConnection() as HttpURLConnection).apply {
-            connectTimeout = 5_000
-            readTimeout = 8_000
-            instanceFollowRedirects = true
-            setRequestProperty("User-Agent", "flight-radar-kotlin/1.0")
-        }
-        return try {
-            if (conn.responseCode != 200) {
-                log.warn("[img-proxy] upstream {} returned {}", url, conn.responseCode)
-                null
-            } else conn.inputStream.use { ImageIO.read(it) }
+        try {
+            val src = download(parsed)?.let(::decode) ?: return@withContext null
+            encodeJpeg(resize(src, tw, th), 0.85f).also { store(cached, it) }
         } catch (e: Exception) {
-            log.warn("[img-proxy] fetch failed {}: {}", url, e.message)
+            log.warn("[img-proxy] failed for host {}: {}", parsed.host, e.message)
             null
-        } finally { conn.disconnect() }
+        }
     }
+
+    internal fun parseAllowed(url: String): URL? {
+        val parsed = runCatching { URI(url).toURL() }.getOrNull() ?: return null
+        if (parsed.protocol !in setOf("http", "https")) return null
+        if (parsed.port != -1 && parsed.port != parsed.defaultPort) return null
+        val host = parsed.host.lowercase()
+        return parsed.takeIf { allowedHostSuffixes.any { host == it || host.endsWith(".$it") } }
+    }
+
+    // Redirects are followed by hand so that every hop is checked against the allowlist.
+    private fun download(start: URL): ByteArray? {
+        var url = start
+        repeat(MAX_HOPS) {
+            val conn = (url.openConnection() as HttpURLConnection).apply {
+                connectTimeout = 5_000
+                readTimeout = 8_000
+                instanceFollowRedirects = false
+                setRequestProperty("User-Agent", "flight-radar-kotlin/1.0")
+            }
+            try {
+                val status = conn.responseCode
+                if (status in 300..399) {
+                    val next = conn.getHeaderField("Location") ?: return null
+                    url = parseAllowed(url.toURI().resolve(next).toString()) ?: return null
+                    return@repeat
+                }
+                if (status != 200) {
+                    log.warn("[img-proxy] upstream {} returned {}", url.host, status)
+                    return null
+                }
+                val bytes = conn.inputStream.use { it.readNBytes(MAX_DOWNLOAD_BYTES + 1) }
+                return bytes.takeIf { it.size <= MAX_DOWNLOAD_BYTES }
+            } finally {
+                conn.disconnect()
+            }
+        }
+        return null
+    }
+
+    // Checks the dimensions in the header first: a tiny file can declare an enormous image.
+    internal fun decode(bytes: ByteArray): BufferedImage? =
+        ImageIO.createImageInputStream(ByteArrayInputStream(bytes)).use { input ->
+            val reader = ImageIO.getImageReaders(input).asSequence().firstOrNull() ?: return null
+            try {
+                reader.input = input
+                val pixels = reader.getWidth(0).toLong() * reader.getHeight(0)
+                if (pixels > MAX_PIXELS) null else reader.read(0)
+            } finally {
+                reader.dispose()
+            }
+        }
 
     // Cover-resize: scale so the source fully covers the target box, then center-crop
     // the overflow. Fills the box completely (no letterboxing) at the cost of trimming
     // top/bottom or sides. Planespotters photos are typically centred, so cropping looks fine.
-    private fun resize(src: BufferedImage, targetW: Int, targetH: Int): BufferedImage {
-        val sw = src.width
-        val sh = src.height
-        val scale = maxOf(targetW.toDouble() / sw, targetH.toDouble() / sh)
-        val scaledW = (sw * scale).toInt().coerceAtLeast(targetW)
-        val scaledH = (sh * scale).toInt().coerceAtLeast(targetH)
+    internal fun resize(src: BufferedImage, targetW: Int, targetH: Int): BufferedImage {
+        val scale = maxOf(targetW.toDouble() / src.width, targetH.toDouble() / src.height)
+        val scaledW = (src.width * scale).toInt().coerceAtLeast(targetW)
+        val scaledH = (src.height * scale).toInt().coerceAtLeast(targetH)
         val offX = (scaledW - targetW) / 2
         val offY = (scaledH - targetH) / 2
         val dst = BufferedImage(targetW, targetH, BufferedImage.TYPE_INT_RGB)
@@ -113,8 +150,26 @@ class ImageProxyService(cacheDirPath: String = System.getProperty("java.io.tmpdi
         return out.toByteArray()
     }
 
-    private fun sha256(s: String): String {
-        val md = MessageDigest.getInstance("SHA-256")
-        return md.digest(s.toByteArray()).joinToString("") { "%02x".format(it) }
+    // Write-then-rename so a concurrent reader never sees a half-written file.
+    internal fun store(target: File, bytes: ByteArray) {
+        runCatching {
+            val tmp = File.createTempFile("img", ".tmp", cacheDir)
+            tmp.writeBytes(bytes)
+            Files.move(tmp.toPath(), target.toPath(), StandardCopyOption.REPLACE_EXISTING)
+
+            val files = cacheDir.listFiles { f -> f.name.endsWith(".jpg") }.orEmpty()
+            if (files.size > maxCacheFiles) {
+                files.sortedBy { it.lastModified() }.take(files.size - maxCacheFiles).forEach { it.delete() }
+            }
+        }.onFailure { log.warn("[img-proxy] cache write failed: {}", it.message) }
+    }
+
+    private fun sha256(s: String): String =
+        MessageDigest.getInstance("SHA-256").digest(s.toByteArray()).joinToString("") { "%02x".format(it) }
+
+    private companion object {
+        const val MAX_HOPS = 4
+        const val MAX_DOWNLOAD_BYTES = 5 * 1024 * 1024
+        const val MAX_PIXELS = 25_000_000L
     }
 }

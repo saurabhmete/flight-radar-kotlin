@@ -4,6 +4,8 @@
 #include <HTTPClient.h>
 #include <ArduinoJson.h>
 
+float radarRangeKm = RADAR_MAX_KM;
+
 static void safeCopy(char *dst, size_t dstLen, const char *src) {
   if (!src) { dst[0] = 0; return; }
   strncpy(dst, src, dstLen - 1);
@@ -30,7 +32,7 @@ static String urlEncode(const char *s) {
 
 // Wrap a remote image URL with our backend resize proxy so the ESP32 can decode
 // at scale=1 (JPEGDEC's scaled modes leave coloured-line artifacts on MCU edges).
-static void buildProxiedImageUrl(char *dst, size_t dstLen, const char *origUrl, int w, int h) {
+void buildProxiedImageUrl(char *dst, size_t dstLen, const char *origUrl, int w, int h) {
   if (!origUrl || !origUrl[0]) { dst[0] = 0; return; }
   String u = String(API_HOST) + "/api/image/proxy?w=" + String(w) + "&h=" + String(h) +
              "&u=" + urlEncode(origUrl);
@@ -43,13 +45,13 @@ int fetchFlights(Flight *out, int maxCount) {
   Serial.println("[fetch] GET " + url);
 
   http.begin(url);
-  http.setTimeout(3000);
+  http.setTimeout(8000);   // first sight of a flight triggers slower lookups on the backend
 
   int code = http.GET();
   if (code != 200) {
     Serial.printf("[fetch] HTTP %d\n", code);
     http.end();
-    return 0;
+    return -1;
   }
 
   String payload = http.getString();
@@ -60,8 +62,14 @@ int fetchFlights(Flight *out, int maxCount) {
 
   if (err) {
     Serial.printf("[fetch] JSON error: %s\n", err.c_str());
-    return 0;
+    return -1;
   }
+
+  if (strcmp(doc["status"] | "ok", "unavailable") == 0) {
+    Serial.println("[fetch] backend has no live data");
+    return -1;
+  }
+  radarRangeKm = doc["radar_range_km"] | RADAR_MAX_KM;
 
   JsonArray arr = doc["flights"].as<JsonArray>();
   int count = 0;
@@ -82,9 +90,11 @@ int fetchFlights(Flight *out, int maxCount) {
     // Route aircraft image through backend proxy at exactly the display slot dimensions
     // (310x107 matches cw-2 x IMAGE_H-1 in display.h) so JPEGDEC decodes at scale=1 — no
     // SCALE_HALF/QUARTER artifacts, and the photo fills the box (proxy does center-crop).
-    buildProxiedImageUrl(fl.image_url, sizeof(fl.image_url), f["aircraft_image_url"] | "", 310, 107);
+    // Silhouettes are SVGs, which can't be proxied or decoded, so skip them.
     const char *imgType = f["aircraft_image_type"] | "";
     fl.image_exact = (strcmp(imgType, "EXACT") == 0);
+    buildProxiedImageUrl(fl.image_url, sizeof(fl.image_url),
+                         fl.image_exact ? (f["aircraft_image_url"] | "") : "", 310, 107);
 
     // Prefer short name, fall back to ICAO type code
     const char *ac = f["aircraft_name_short"] | "";
@@ -98,6 +108,9 @@ int fetchFlights(Flight *out, int maxCount) {
     fl.lat         = f["lat"]          | 0.0f;
     fl.lon         = f["lon"]          | 0.0f;
     fl.distance_km = f["distance_km"]  | 0.0f;
+    fl.vertical_rate = f["vertical_rate"] | 0.0f;
+    fl.bearing     = f["bearing_deg"]   | 0.0f;
+    fl.elevation   = f["elevation_deg"] | -1.0f;
 
     Serial.printf("[fetch] #%d: %s  %s→%s  %.0fft  %.0fkm/h  %.1fkm\n",
                   count, fl.callsign, fl.origin, fl.destination,

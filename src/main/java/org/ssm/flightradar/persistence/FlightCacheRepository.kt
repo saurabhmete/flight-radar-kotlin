@@ -14,8 +14,10 @@ interface FlightCacheRepository {
         nowEpoch: Long
     )
 
+    /** The image belongs to the airframe, so [icao24] is stored with it. */
     suspend fun updateAircraftImage(
         callsign: String,
+        icao24: String,
         aircraftImageUrl: String,
         aircraftImageType: AircraftImageType
     )

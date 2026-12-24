@@ -43,6 +43,10 @@
 #define SPOTIFY_CLIENT_SECRET "your_client_secret_here"
 #define SPOTIFY_REFRESH_TOKEN "your_refresh_token_here"
 
+// ── Clock ─────────────────────────────────────────────────────────────────────
+// POSIX timezone string (default: Germany)
+#define TIMEZONE  "CET-1CEST,M3.5.0,M10.5.0/3"
+
 // ── App ───────────────────────────────────────────────────────────────────────
 #define FETCH_INTERVAL_MS  15000UL   // refresh every 15 s (matches web)
 #define MAX_FLIGHTS        3         // 1 primary + 2 compact

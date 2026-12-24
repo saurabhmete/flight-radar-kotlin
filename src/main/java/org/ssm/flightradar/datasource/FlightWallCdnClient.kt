@@ -12,6 +12,7 @@ import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
 import org.slf4j.LoggerFactory
 import org.ssm.flightradar.config.AppConfig
+import org.ssm.flightradar.service.enrichment.NameLookup
 
 /**
  * Best-effort lookups for human-friendly names.
@@ -20,7 +21,7 @@ import org.ssm.flightradar.config.AppConfig
  * - /oss/lookup/airline/{ICAO}.json -> { display_name_full }
  * - /oss/lookup/aircraft/{ICAO}.json -> { display_name_short, display_name_full }
  */
-class FlightWallCdnClient(private val config: AppConfig) {
+class FlightWallCdnClient(private val config: AppConfig) : NameLookup {
 
     private val log = LoggerFactory.getLogger(FlightWallCdnClient::class.java)
 
@@ -46,7 +47,7 @@ class FlightWallCdnClient(private val config: AppConfig) {
         val displayNameFull: String? = null
     )
 
-    suspend fun lookupAirlineNameFull(operatorIcao: String): String? {
+    override suspend fun lookupAirlineNameFull(operatorIcao: String): String? {
         val code = operatorIcao.trim().uppercase()
         if (code.isBlank()) return null
 
@@ -62,7 +63,7 @@ class FlightWallCdnClient(private val config: AppConfig) {
         }
     }
 
-    suspend fun lookupAircraftNames(aircraftTypeIcao: String): Pair<String?, String?> {
+    override suspend fun lookupAircraftNames(aircraftTypeIcao: String): Pair<String?, String?> {
         val code = aircraftTypeIcao.trim().uppercase()
         if (code.isBlank()) return null to null
 

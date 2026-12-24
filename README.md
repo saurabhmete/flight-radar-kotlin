@@ -72,10 +72,10 @@ An aircraft is considered visible only if all three conditions hold:
 ```
 altitude_m      >= 500
 distance_km     <= MAX_DISTANCE_KM          (configurable, default 20 km)
-distance_km     <= 3.57 × √altitude_m       (geometric horizon)
+distance_km     <= 0.25 × 3.57 × √altitude_m   (a quarter of the geometric horizon)
 ```
 
-`3.57 × √h` approximates the horizon distance in km (h in metres). At 10 000 m cruise altitude this gives ~89 km theoretical line-of-sight; capped by `MAX_DISTANCE_KM` for practical "overhead" viewing (20 km ≈ 28° elevation — clearly visible from a window).
+`3.57 × √h` approximates the horizon distance in km (h in metres). At 10 000 m that is ~357 km, but an aircraft near the horizon isn't really visible, so only a quarter of it (~89 km) counts; it is further capped by `MAX_DISTANCE_KM` for practical "overhead" viewing (20 km ≈ 27° elevation — clearly visible from a window).
 
 Private and general aviation flights (non-ICAO-airline callsigns) are filtered out entirely.
 
@@ -122,7 +122,9 @@ Ktor REST API  →  Responsive HTML/CSS/JS UI
 - Aircraft silhouette SVG rotates by `true_track` heading
 - Aircraft photos displayed full-width without cropping (`object-fit: contain`)
 - Callsign + ICAO24 shown side by side
-- 15-second polling with `onerror` image fallback
+- Weather, moon phase and a cloud-cover hint when nothing is overhead
+- "Look NE · 32° up" on every full card
+- 15-second polling (paused in background tabs) with `onerror` image fallback
 
 ---
 
@@ -140,9 +142,21 @@ Redirects to the dashboard UI.
 | Parameter | Description | Default |
 |---|---|---|
 | `limit` | Max flights to return | `3` |
-| `max_distance_km` | Override distance cap | from config |
+| `max_distance_km` | Narrow the radius (can't exceed `MAX_DISTANCE_KM`) | from config |
 
-Returns flights passing the visibility model, fully enriched.
+Returns flights passing the visibility model, fully enriched. Each flight includes `bearing_deg` and `elevation_deg` (where to look) and `vertical_rate` (m/s). Top-level fields:
+
+- `status`: `ok`, `stale` (last OpenSky call failed, serving a recent snapshot) or `unavailable` (no live data, so an empty list does **not** mean an empty sky)
+- `updated_at`: epoch seconds of the snapshot
+- `radar_range_km`: the configured `MAX_DISTANCE_KM`
+
+All clients share one OpenSky snapshot, and positions are projected forward along each track to the time of the request.
+
+### `GET /api/weather`
+Current weather at the observer (Open-Meteo, no key, cached 10 min), including cloud cover, sunrise/sunset and moon phase. `503` if unavailable.
+
+### `GET /api/image/proxy?u=<url>&w=<px>&h=<px>`
+Resized JPEG of an aircraft photo or album cover for the ESP32. Allowlisted hosts only.
 
 ---
 
@@ -157,16 +171,17 @@ All values are read from environment variables (or AWS SSM Parameter Store if en
 | `MONGO_DB` | Database name | `flight_radar` |
 | `OPENSKY_CLIENT_ID` | OpenSky OAuth client ID | required |
 | `OPENSKY_CLIENT_SECRET` | OpenSky OAuth secret | required |
-| `AEROAPI_KEY` | FlightAware AeroAPI key | required |
+| `AEROAPI_KEY` | FlightAware AeroAPI key (without it, no routes) | empty |
 | `AEROAPI_BASE_URL` | AeroAPI base URL | `https://aeroapi.flightaware.com/aeroapi` |
 | `FLIGHTWALL_CDN_BASE_URL` | FlightWall CDN base | `https://cdn.theflightwall.com` |
 | `CENTER_LAT` | Observer latitude | `51.5136` |
 | `CENTER_LON` | Observer longitude | `7.4653` |
 | `BBOX_DELTA_DEG` | OpenSky bounding box half-size (°) | `1.0` |
 | `MAX_DISTANCE_KM` | Max distance to show a flight | `20.0` |
-| `AEROAPI_MAX_CALLS_PER_DAY` | Daily AeroAPI budget | `15` |
-| `AEROAPI_NEGATIVE_CACHE_SECONDS` | Don't retry failed lookups for N seconds | `86400` |
-| `AEROAPI_MAX_ATTEMPTS_PER_CALLSIGN` | Lifetime AeroAPI attempts per callsign | `2` |
+| `OPENSKY_CACHE_SECONDS` | Min. seconds between OpenSky calls (quota: 4000/day, so keep ≥ 22) | `25` |
+| `AEROAPI_MAX_CALLS_PER_DAY` | Daily AeroAPI budget | `30` |
+| `AEROAPI_NEGATIVE_CACHE_SECONDS` | Don't retry failed lookups for N seconds | `21600` |
+| `AEROAPI_MAX_ATTEMPTS_PER_CALLSIGN` | Lifetime AeroAPI attempts per callsign | `1` |
 
 **Setting your location:** drop a pin at your address in Google Maps, copy the coordinates into `CENTER_LAT` / `CENTER_LON`.
 

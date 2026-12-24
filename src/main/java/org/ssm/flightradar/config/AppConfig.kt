@@ -32,13 +32,20 @@ data class AppConfig(
     val bboxDeltaDeg: Double,
 
     /** Hard cap on how far a flight can be and still appear (km). */
-    val maxDistanceKm: Double
+    val maxDistanceKm: Double,
+
+    /**
+     * Minimum seconds between OpenSky calls, shared by all clients.
+     * The free quota is 4000 calls/day, so anything below 22 can exhaust it.
+     */
+    val openSkyCacheSeconds: Long = 25
 ) {
     companion object {
 
         fun fromEnv(): AppConfig {
 
-            val ssm = AwsParameterStore()
+            // Lazy: no AWS client at all when everything comes from env vars.
+            val ssm by lazy { AwsParameterStore() }
 
             fun secret(
                 envName: String,
@@ -89,7 +96,8 @@ data class AppConfig(
 
                 aeroApiKey = secret(
                     envName = "AEROAPI_KEY",
-                    ssmName = "/flight-radar/aeroapi/key"
+                    ssmName = "/flight-radar/aeroapi/key",
+                    default = "" // optional: without it, routes are simply not shown
                 ),
 
                 aeroApiBaseUrl = value(
@@ -111,7 +119,8 @@ data class AppConfig(
                 centerLat = (System.getenv("CENTER_LAT") ?: "51.5136").toDouble(),
                 centerLon = (System.getenv("CENTER_LON") ?: "7.4653").toDouble(),
                 bboxDeltaDeg = (System.getenv("BBOX_DELTA_DEG") ?: "1.0").toDouble(),
-                maxDistanceKm = (System.getenv("MAX_DISTANCE_KM") ?: "20.0").toDouble()
+                maxDistanceKm = (System.getenv("MAX_DISTANCE_KM") ?: "20.0").toDouble(),
+                openSkyCacheSeconds = (System.getenv("OPENSKY_CACHE_SECONDS") ?: "25").toLong()
             )
         }
     }

@@ -5,8 +5,13 @@ import kotlinx.serialization.Serializable
 
 @Serializable
 data class NearbyFlightsResponseDto(
-    val flights: List<NearbyFlightDto>
+    val flights: List<NearbyFlightDto>,
+    /** ok | stale | unavailable */
+    val status: String,
+    @SerialName("updated_at") val updatedAt: Long?,
+    @SerialName("radar_range_km") val radarRangeKm: Double
 )
+
 @Serializable
 data class NearbyFlightDto(
     val icao24: String,
@@ -16,7 +21,10 @@ data class NearbyFlightDto(
     val lon: Double,
     val velocity: Double?,
     @SerialName("true_track") val trueTrack: Double?,
+    @SerialName("vertical_rate") val verticalRate: Double?,
     @SerialName("distance_km") val distanceKm: Double,
+    @SerialName("bearing_deg") val bearingDeg: Double,
+    @SerialName("elevation_deg") val elevationDeg: Double,
 
     val departure: String?,
     @SerialName("departure_name") val departureName: String?,

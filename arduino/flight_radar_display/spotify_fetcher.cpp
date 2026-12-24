@@ -1,12 +1,13 @@
 #include "spotify_fetcher.h"
 #include "config.h"
+#include "flight_fetcher.h"
 
 #include <WiFiClientSecure.h>
 #include <HTTPClient.h>
 #include <ArduinoJson.h>
 #include <mbedtls/base64.h>
 
-static char          _token[256]  = {};
+static char          _token[1024] = {};   // no documented length limit
 static unsigned long _tokenExpiry = 0;
 
 // ── Token management ─────────────────────────────────────────────────────────
@@ -46,8 +47,9 @@ bool spotifyRefreshToken() {
 
   const char *tok = doc["access_token"] | "";
   if (!tok[0]) return false;
+  if (strlen(tok) >= sizeof(_token)) { Serial.println("[spotify] token too long"); return false; }
 
-  strncpy(_token, tok, sizeof(_token) - 1);
+  strcpy(_token, tok);
   int expiresIn = doc["expires_in"] | 3600;
   _tokenExpiry  = millis() + (unsigned long)(expiresIn - 60) * 1000UL;
 
@@ -82,6 +84,7 @@ bool fetchNowPlaying(SpotifyTrack &out) {
   }
   if (code != 200) {
     Serial.printf("[spotify] now-playing HTTP %d\n", code);
+    if (code == 401) _token[0] = 0;   // get a new token on the next poll
     http.end();
     return false;
   }
@@ -113,13 +116,13 @@ bool fetchNowPlaying(SpotifyTrack &out) {
   out.album[sizeof(out.album) - 1] = 0;
 
   // Spotify returns images largest-first [640, 300, 64].
-  // Use the medium (300x300) — good quality, reasonable download size.
+  // Use the medium one, resized by the backend to exactly the art box height: decoding
+  // 300 px directly would only fit at half scale (150 px).
   JsonArray images = item["album"]["images"].as<JsonArray>();
   out.art_url[0] = 0;
   if (images.size() > 0) {
     int idx = (images.size() >= 2) ? 1 : 0;   // prefer 300x300, fall back to 640
-    strncpy(out.art_url, images[idx]["url"] | "", sizeof(out.art_url) - 1);
-    out.art_url[sizeof(out.art_url) - 1] = 0;
+    buildProxiedImageUrl(out.art_url, sizeof(out.art_url), images[idx]["url"] | "", 280, 280);
   }
 
   out.valid = true;

@@ -9,7 +9,8 @@ ESP32-S3 3.5″ QSPI display that fetches nearby flights from the Kotlin backend
 | Module | JC3248W535C_I_Y (ESP32-S3-WROOM-1) |
 | Display | 3.5″ IPS, 320 × 480, AXS15231B driver via QSPI |
 | Touch | AXS15231B I²C (addr 0x3B) |
-| Flash | 16 MB | PSRAM | 8 MB OPI |
+| Flash | 4 MB |
+| PSRAM | 8 MB OPI |
 
 ### Pinout used
 
@@ -38,14 +39,15 @@ ESP32-S3 3.5″ QSPI display that fetches nearby flights from the Kotlin backend
    |---------|-------|
    | Board | ESP32S3 Dev Module |
    | PSRAM | OPI PSRAM |
-   | Flash Size | 16MB |
-   | Partition Scheme | 16M Flash (3MB APP/9.9MB FATFS) |
+   | Flash Size | 4MB (16MB causes a crash loop) |
+   | Partition Scheme | Huge APP (3MB No OTA/1MB SPIFFS) |
    | USB CDC On Boot | Enabled |
    | Upload Speed | 921600 |
 
 3. **Install libraries** (Library Manager)
    - `Arduino_GFX` by moononournation ≥ 1.5.0
    - `ArduinoJson` by Benoit Blanchon ≥ 7.x
+   - `JPEGDEC` by Larry Bank
 
 ## Flashing
 
@@ -81,7 +83,7 @@ arduino/
 ## API used
 
 ```
-GET /api/flights/nearby?limit=8
+GET /api/flights/nearby?limit=3
 ```
-Returns `{ "flights": [ { callsign, altitude (m), velocity (m/s), ... } ] }`.
-The sketch converts altitude → feet and velocity → knots automatically.
+Returns `{ "status": "ok", "radar_range_km": 20, "flights": [ { callsign, altitude (m), velocity (m/s), ... } ] }`.
+The sketch converts altitude → feet and velocity → km/h automatically.
