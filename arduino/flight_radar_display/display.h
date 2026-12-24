@@ -503,7 +503,14 @@ static void _drawPrimaryCard(const Flight &f) {
   y += 2;
 
   // ── Route: AMS ──→ JFK ───────────────────────────────────────────────────
-  _drawRoute(px, y, f.origin, f.destination, pw);
+  if (f.origin[0] || f.destination[0]) {
+    _drawRoute(px, y, f.origin[0] ? f.origin : "?", f.destination[0] ? f.destination : "?", pw);
+  } else {
+    _gfx->setTextColor(C_DIM2);
+    _gfx->setTextSize(1);
+    _gfx->setCursor(px, y + 4);
+    _gfx->print("Route unknown");
+  }
   y += 20;
 
   // Airport names (dim, SIZE 1)
@@ -577,11 +584,12 @@ static void _drawCompactCard(const Flight &f, int cardY) {
   int csW = strlen(cs) * 12;
 
   // Route "FRA → LHR" in SIZE 1 after callsign
-  if (f.origin[0] && f.destination[0]) {
+  if (f.origin[0] || f.destination[0]) {
     _gfx->setTextColor(C_ACCENT);
     _gfx->setTextSize(1);
     char route[14];
-    snprintf(route, sizeof(route), "%s > %s", f.origin, f.destination);
+    snprintf(route, sizeof(route), "%s > %s",
+             f.origin[0] ? f.origin : "?", f.destination[0] ? f.destination : "?");
     _gfx->setCursor(px + csW + 6, y + 4);
     _gfx->print(route);
   }

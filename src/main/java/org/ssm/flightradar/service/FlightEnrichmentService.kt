@@ -230,7 +230,8 @@ class FlightEnrichmentService(
 
         val result = TimeoutRunner.run(aeroTimeoutMs) {
             aeroApi.fetchFlightInfo(cleanCallsign)
-        } ?: Lookup.Failed
+        }
+        if (result == null) log.warn("AeroAPI timed out after {} ms for {}", aeroTimeoutMs, cleanCallsign)
 
         val info = when (result) {
             is Lookup.Found -> result.value
@@ -238,7 +239,11 @@ class FlightEnrichmentService(
                 // "Unknown flight" uses up an attempt and waits for hours. A timeout or 5xx says
                 // nothing about the flight, so it only waits briefly (the daily cap still applies).
                 val notFound = result == Lookup.NotFound
-                val wait = if (notFound) config.aeroApiNegativeCacheSeconds else AERO_RETRY_SECONDS
+                val wait = when {
+                    notFound -> config.aeroApiNegativeCacheSeconds
+                    result == null -> AERO_TIMEOUT_RETRY_SECONDS // soon, while the plane is still in range
+                    else -> AERO_RETRY_SECONDS
+                }
                 db("negative cache write") {
                     cache.updateEnrichment(
                         callsign = cleanCallsign,
@@ -333,6 +338,7 @@ class FlightEnrichmentService(
     private companion object {
         const val DB_TIMEOUT_MS = 2_000L
         const val AERO_RETRY_SECONDS = 600L
+        const val AERO_TIMEOUT_RETRY_SECONDS = 60L
         const val PHOTO_TIMEOUT_MS = 1_500L
         const val PHOTO_RETRY_SECONDS = 60L
         const val NO_PHOTO_SECONDS = 86_400L

@@ -194,18 +194,18 @@ function fullCard(f) {
         ${ac ? `<span class="aircraft-type">${esc(ac)}</span>` : ''}
       </div>
       ${op ? `<div class="operator-name">${esc(op)}</div>` : ''}
-      ${dep && arr ? `
+      ${dep || arr ? `
         <div class="route">
-          <span class="route-code">${esc(dep)}</span>
+          <span class="route-code">${esc(dep || '?')}</span>
           <div class="route-line"></div>
           <div class="route-arrow"></div>
-          <span class="route-code">${esc(arr)}</span>
+          <span class="route-code">${esc(arr || '?')}</span>
         </div>
         ${(dn || an) ? `<div class="route-names">
           <span>${esc(dn || dep)}</span>
           <span>${esc(an || arr)}</span>
         </div>` : ''}
-      ` : ''}
+      ` : '<div class="route-names"><span>Route unknown</span></div>'}
       ${st ? `<div class="stats">${st}</div>` : ''}
       <div class="look">${esc(lookStr(f))}</div>
     </div>
@@ -229,7 +229,7 @@ function compactCard(f) {
       <div class="compact-top">
         <span class="cs-sm">${cs}</span>
         ${icao ? `<span class="icao24-sm">${icao}</span>` : ''}
-        ${dep && arr ? `<span class="route-compact">${esc(dep)} → ${esc(arr)}</span>` : ''}
+        ${dep || arr ? `<span class="route-compact">${esc(dep || '?')} → ${esc(arr || '?')}</span>` : ''}
         <span class="km">${esc(kmStr(f.distance_km))}</span>
       </div>
       <div class="compact-bot">

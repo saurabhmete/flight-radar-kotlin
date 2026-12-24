@@ -58,6 +58,17 @@ class FlightEnrichmentServiceTest {
     }
 
     @Test
+    fun `slow route lookup is retried after a minute`() = runBlocking {
+        var calls = 0
+        val s = enrichmentService(cache, route = { if (++calls == 1) kotlinx.coroutines.delay(60_000); route })
+        assertNull(s.enrich(flight, 1000).departure)
+        s.enrich(flight, 1030)
+        assertEquals(1, calls)
+        assertEquals("EDDF", s.enrich(flight, 1061).departure)
+        assertEquals(2, calls)
+    }
+
+    @Test
     fun `simultaneous requests pay for one route lookup`() = runBlocking {
         var calls = 0
         val s = enrichmentService(cache, route = { calls++; kotlinx.coroutines.delay(20); route })

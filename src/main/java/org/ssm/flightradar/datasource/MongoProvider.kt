@@ -1,12 +1,12 @@
 package org.ssm.flightradar.datasource
 
-import com.mongodb.client.model.FindOneAndUpdateOptions
-import com.mongodb.client.model.IndexOptions
-import com.mongodb.client.model.ReturnDocument
+import com.mongodb.client.model.ReplaceOptions
 import com.mongodb.client.model.UpdateOptions
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
-import org.bson.conversions.Bson
 import org.litote.kmongo.*
 import org.litote.kmongo.coroutine.*
 import org.litote.kmongo.reactivestreams.KMongo
@@ -16,6 +16,8 @@ import org.ssm.flightradar.domain.AircraftImageType
 import org.ssm.flightradar.persistence.DailyCounterDocument
 import org.ssm.flightradar.persistence.FlightCacheDocument
 import org.ssm.flightradar.persistence.FlightCacheRepository
+import org.ssm.flightradar.persistence.FlightIndex
+import org.ssm.flightradar.persistence.FlightStore
 
 class MongoProvider(config: AppConfig) : FlightCacheRepository {
 
@@ -27,6 +29,13 @@ class MongoProvider(config: AppConfig) : FlightCacheRepository {
     private val flights = database.getCollection<FlightCacheDocument>("flights")
     private val daily = database.getCollection<DailyCounterDocument>("daily_counters")
 
+    private val index = FlightIndex(object : FlightStore {
+        override suspend fun loadAll() = flights.find().toList()
+        override suspend fun save(doc: FlightCacheDocument) {
+            flights.replaceOne(FlightCacheDocument::id eq doc.id, doc, ReplaceOptions().upsert(true))
+        }
+    }, CoroutineScope(SupervisorJob() + Dispatchers.IO))
+
     init {
         // Unique index on date makes the upsert in tryAcquireAeroApiSlot truly atomic —
         // without it, concurrent requests can create duplicate date documents and bypass the cap.
@@ -34,47 +43,28 @@ class MongoProvider(config: AppConfig) : FlightCacheRepository {
             runCatching {
                 withTimeout(5_000) { daily.ensureUniqueIndex(DailyCounterDocument::date) }
             }.onFailure { log.warn("Could not ensure daily_counters index: {}", it.message) }
-            // Every request looks flights up by callsign.
-            runCatching {
-                withTimeout(5_000) { flights.ensureIndex(FlightCacheDocument::callsign) }
-            }.onFailure { log.warn("Could not ensure flights index: {}", it.message) }
         }
     }
 
-    override suspend fun getCachedFlight(callsign: String): FlightCacheDocument? {
-        return flights.findOne(FlightCacheDocument::callsign eq callsign)
-    }
+    override suspend fun getCachedFlight(callsign: String): FlightCacheDocument? = index.get(callsign)
 
-    override suspend fun upsertObservation(callsign: String, icao24: String, nowEpoch: Long) {
-        flights.updateOne(
-            filter = FlightCacheDocument::callsign eq callsign,
-            update = combine(
-                setOnInsert(FlightCacheDocument::callsign, callsign),
-                setOnInsert(FlightCacheDocument::icao24, icao24),
-                setOnInsert(FlightCacheDocument::firstSeenEpoch, nowEpoch),
-                setValue(FlightCacheDocument::lastSeenEpoch, nowEpoch),
-                setValue(FlightCacheDocument::cachedAtEpoch, nowEpoch)
-            ),
-            options = UpdateOptions().upsert(true)
-        )
-    }
+    override suspend fun upsertObservation(callsign: String, icao24: String, nowEpoch: Long) =
+        index.update(callsign) { old ->
+            (old ?: FlightCacheDocument(
+                callsign = callsign, icao24 = icao24, firstSeenEpoch = nowEpoch, cachedAtEpoch = nowEpoch
+            )).copy(lastSeenEpoch = nowEpoch, cachedAtEpoch = nowEpoch)
+        }
 
     override suspend fun updateAircraftImage(
         callsign: String,
         icao24: String,
         aircraftImageUrl: String,
         aircraftImageType: AircraftImageType
-    ) {
-        flights.updateOne(
-            FlightCacheDocument::callsign eq callsign,
-            combine(
-                setValue(FlightCacheDocument::icao24, icao24),
-                setValue(FlightCacheDocument::aircraftImageUrl, aircraftImageUrl),
-                setValue(FlightCacheDocument::aircraftImageType, aircraftImageType.name)
-            )
-        )
+    ) = index.update(callsign) { old ->
+        old?.copy(icao24 = icao24, aircraftImageUrl = aircraftImageUrl, aircraftImageType = aircraftImageType.name)
     }
 
+    /** Null arguments leave the stored value as it is. */
     override suspend fun updateEnrichment(
         callsign: String,
         departureIcao: String?,
@@ -87,38 +77,18 @@ class MongoProvider(config: AppConfig) : FlightCacheRepository {
         aeroApiCheckedAtEpoch: Long?,
         aeroApiNotFoundUntilEpoch: Long?,
         aeroApiAttemptCountDelta: Int
-    ) {
-        val updates = mutableListOf<Bson>()
-
-        if (departureIcao != null) updates += setValue(FlightCacheDocument::departureIcao, departureIcao)
-        if (arrivalIcao != null) updates += setValue(FlightCacheDocument::arrivalIcao, arrivalIcao)
-
-        if (operatorIcao != null) updates += setValue(FlightCacheDocument::operatorIcao, operatorIcao)
-        if (aircraftTypeIcao != null) updates += setValue(FlightCacheDocument::aircraftTypeIcao, aircraftTypeIcao)
-
-        if (operatorName != null) updates += setValue(FlightCacheDocument::operatorName, operatorName)
-        if (aircraftNameShort != null) updates += setValue(FlightCacheDocument::aircraftNameShort, aircraftNameShort)
-        if (aircraftNameFull != null) updates += setValue(FlightCacheDocument::aircraftNameFull, aircraftNameFull)
-
-        if (aeroApiCheckedAtEpoch != null) updates += setValue(
-            FlightCacheDocument::aeroApiCheckedAtEpoch,
-            aeroApiCheckedAtEpoch
-        )
-        if (aeroApiNotFoundUntilEpoch != null) updates += setValue(
-            FlightCacheDocument::aeroApiNotFoundUntilEpoch,
-            aeroApiNotFoundUntilEpoch
-        )
-
-        if (aeroApiAttemptCountDelta != 0) updates += inc(
-            FlightCacheDocument::aeroApiAttemptCount,
-            aeroApiAttemptCountDelta
-        )
-
-        if (updates.isEmpty()) return
-
-        flights.updateOne(
-            filter = FlightCacheDocument::callsign eq callsign,
-            update = combine(updates)
+    ) = index.update(callsign) { old ->
+        old?.copy(
+            departureIcao = departureIcao ?: old.departureIcao,
+            arrivalIcao = arrivalIcao ?: old.arrivalIcao,
+            operatorIcao = operatorIcao ?: old.operatorIcao,
+            aircraftTypeIcao = aircraftTypeIcao ?: old.aircraftTypeIcao,
+            operatorName = operatorName ?: old.operatorName,
+            aircraftNameShort = aircraftNameShort ?: old.aircraftNameShort,
+            aircraftNameFull = aircraftNameFull ?: old.aircraftNameFull,
+            aeroApiCheckedAtEpoch = aeroApiCheckedAtEpoch ?: old.aeroApiCheckedAtEpoch,
+            aeroApiNotFoundUntilEpoch = aeroApiNotFoundUntilEpoch ?: old.aeroApiNotFoundUntilEpoch,
+            aeroApiAttemptCount = old.aeroApiAttemptCount + aeroApiAttemptCountDelta
         )
     }
 

@@ -12,6 +12,11 @@ static void safeCopy(char *dst, size_t dstLen, const char *src) {
   dst[dstLen - 1] = 0;
 }
 
+// Three-letter code, or the four-letter one if there is none (same as web app)
+static void copyAirport(char *dst, size_t dstLen, const char *iata, const char *icao) {
+  safeCopy(dst, dstLen, iata[0] ? iata : icao);
+}
+
 static String urlEncode(const char *s) {
   static const char *hex = "0123456789ABCDEF";
   String out;
@@ -82,8 +87,8 @@ int fetchFlights(Flight *out, int maxCount) {
     const char *cs = f["callsign"] | "";
     if (!cs || !cs[0]) cs = fl.icao24;
     safeCopy(fl.callsign, sizeof(fl.callsign), cs[0] ? cs : "------");
-    safeCopy(fl.origin,        sizeof(fl.origin),         f["departure_iata"]     | "");
-    safeCopy(fl.destination,   sizeof(fl.destination),    f["arrival_iata"]       | "");
+    copyAirport(fl.origin,      sizeof(fl.origin),      f["departure_iata"] | "", f["departure"] | "");
+    copyAirport(fl.destination, sizeof(fl.destination), f["arrival_iata"]   | "", f["arrival"]   | "");
     safeCopy(fl.origin_name,   sizeof(fl.origin_name),    f["departure_name"]     | "");
     safeCopy(fl.dest_name,     sizeof(fl.dest_name),      f["arrival_name"]       | "");
     safeCopy(fl.operator_name, sizeof(fl.operator_name),  f["operator_name"]      | "");
