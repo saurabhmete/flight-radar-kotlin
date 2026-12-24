@@ -36,6 +36,8 @@ struct Weather {
   HourForecast hours[FORECAST_HOURS];   // starting with the next full hour
   uint8_t     hour_count;
   uint32_t    sunrise, sunset;          // unix time, today; 0 = unknown
+  char        hint[40];                 // from the backend, e.g. "Rain in 20 min"
+  bool        from_backend;             // radar-corrected; hint is authoritative even if empty
   bool        valid;
 };
 

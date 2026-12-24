@@ -930,7 +930,8 @@ static void _drawForecast(const Weather &w) {
   _gfx->drawLine(20, 364, SCREEN_W - 20, 364, C_BORDER);
 
   char buf[40];
-  _rainHint(w, buf, sizeof(buf));
+  if (w.from_backend) strlcpy(buf, w.hint, sizeof(buf));
+  else                _rainHint(w, buf, sizeof(buf));
   _printCentred(SCREEN_W / 2, 374, 1, buf[0] ? C_ACCENT : C_DIM3, buf[0] ? buf : "Next hours");
 
   int colW = (SCREEN_W - 8) / w.hour_count;

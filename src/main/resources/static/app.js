@@ -295,7 +295,6 @@ function skyHint(w) {
 }
 
 const HOUR_ICONS = { clear: '☀️', partly: '⛅', cloudy: '☁️', fog: '🌫️', drizzle: '🌦️', rain: '🌧️', snow: '🌨️', storm: '⛈️' };
-const WET = ['drizzle', 'rain', 'snow', 'storm'];
 
 function hourIcon(h) {
   const kind = weatherKind(h.code);
@@ -305,23 +304,9 @@ function hourIcon(h) {
   return HOUR_ICONS[kind];
 }
 
-// The one change worth knowing: when it starts, or when it stops.
-function rainHint(w) {
-  const isWet  = x => WET.includes(weatherKind(x.code));
-  const wetNow = isWet(w);
-  for (const h of w.hourly) {
-    const pct = h.rain_pct ?? 0;
-    if (!wetNow && isWet(h) && pct >= 50) {
-      return `${weatherKind(h.code) === 'snow' ? 'Snow' : 'Rain'} likely around ${h.time}`;
-    }
-    if (wetNow && !isWet(h) && pct < 50) return `Dry from around ${h.time}`;
-  }
-  return wetNow ? 'Staying wet for the next hours' : '';
-}
-
 function forecastHtml(w) {
   if (!w.hourly || !w.hourly.length) return '';
-  const hint = rainHint(w);
+  const hint = w.hint || '';
   return `<div class="forecast">
     ${hint ? `<div class="forecast-hint">${esc(hint)}</div>` : ''}
     <div class="hours">${w.hourly.map(h => `<div class="hour">
@@ -342,6 +327,7 @@ function weatherHtml(w) {
     <div class="weather-meta">Feels like ${Math.round(w.feels_like_c)}° · Wind ${Math.round(w.wind_kmh)} km/h · Humidity ${w.humidity}%</div>
     <div class="weather-meta">${esc([skyHint(w), sun].filter(Boolean).join(' · '))}</div>
     ${forecastHtml(w)}
+    <div class="weather-source">Weather: Open-Meteo · Radar: Deutscher Wetterdienst</div>
   </section>`;
 }
 

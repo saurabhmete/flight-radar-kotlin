@@ -7,6 +7,7 @@ import io.ktor.server.http.content.*
 import org.ssm.flightradar.config.AppConfig
 import org.ssm.flightradar.datasource.MongoProvider
 import org.ssm.flightradar.datasource.OpenSkyClient
+import org.ssm.flightradar.datasource.RadarClient
 import org.ssm.flightradar.datasource.WeatherClient
 import org.ssm.flightradar.api.dto.ErrorResponseDto
 import org.ssm.flightradar.api.dto.NearbyFlightsResponseDto
@@ -26,7 +27,7 @@ fun Application.registerRoutes(config: AppConfig) {
     val airportLookup = AirportLookupService()
     val enrichment = FlightEnrichmentService(config, mongo, airportLookup)
     val service = FlightService(openSky, config, enrichment)
-    val weather = WeatherService(WeatherClient(config))
+    val weather = WeatherService(WeatherClient(config), RadarClient(config))
     val imageProxy = ImageProxyService()
 
     routing {

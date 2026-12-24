@@ -485,6 +485,7 @@ html, body {
   border-top: 1px solid var(--border);
 }
 
+.weather-source { font-size: 11px; color: var(--text2); margin-top: 8px; }
 .forecast-hint { font-size: var(--fs-label); color: var(--accent); margin-bottom: 14px; }
 .hours { display: flex; justify-content: space-between; }
 .hour  { flex: 1; display: flex; flex-direction: column; align-items: center; gap: 6px; }

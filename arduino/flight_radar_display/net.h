@@ -35,6 +35,7 @@ static volatile uint32_t _netCmdsDone   = 0;
 static uint32_t          _netCmdsSent   = 0;       // loop() only
 
 static const unsigned long WEATHER_TTL_MS   = 600000UL;  // 10 min
+static const unsigned long WEATHER_LAN_MS   =  60000UL;  // backend: cheap, and "rain in 10 min" must stay true
 static const unsigned long WEATHER_RETRY_MS =  15000UL;
 static const unsigned long SPOTIFY_POLL_MS  =   5000UL;
 static const unsigned long FEED_GRACE_MS    =  60000UL;  // keep the last flights this long on errors
@@ -100,7 +101,7 @@ static void _netFlights() {
 static void _netWeather() {
   static Weather w = {};
   bool ok = fetchWeather(w);
-  _weatherNext = millis() + (ok ? WEATHER_TTL_MS : WEATHER_RETRY_MS);
+  _weatherNext = millis() + (!ok ? WEATHER_RETRY_MS : w.from_backend ? WEATHER_LAN_MS : WEATHER_TTL_MS);
   if (!ok) return;
   NetGuard g;
   _net.weather = w;

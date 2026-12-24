@@ -49,7 +49,70 @@ static const char* _condition(int code) {
   return "Unknown";
 }
 
+static uint32_t _todayAt(const char *hhmm) {
+  int h, m;
+  struct tm ti;
+  time_t now = time(nullptr);
+  if (!hhmm || sscanf(hhmm, "%d:%d", &h, &m) != 2 || now < 946684800L) return 0;
+  localtime_r(&now, &ti);
+  ti.tm_hour = h; ti.tm_min = m; ti.tm_sec = 0; ti.tm_isdst = -1;
+  return (uint32_t)mktime(&ti);
+}
+
+// The backend combines the forecast with rain radar, so it is preferred.
+static bool _fetchFromBackend(Weather &out) {
+  HTTPClient http;
+  http.begin(String(API_HOST) + "/api/weather");
+  http.setTimeout(8000);
+  int code = http.GET();
+  if (code != 200) {
+    Serial.printf("[weather] backend HTTP %d\n", code);
+    http.end();
+    return false;
+  }
+  String payload = http.getString();
+  http.end();
+
+  JsonDocument doc;
+  if (deserializeJson(doc, payload) || !doc["hint"].is<const char *>()) return false;  // older backend
+
+  out.temp_c     = doc["temperature_c"] | 0.0f;
+  out.feels_c    = doc["feels_like_c"]  | 0.0f;
+  out.humidity   = doc["humidity"]      | 0;
+  out.wind_kmh   = (uint8_t)min(255.0f, doc["wind_kmh"] | 0.0f);
+  out.code       = doc["code"]          | 0;
+  out.is_night   = !(doc["is_day"]      | true);
+  out.icon       = _icon(out.code);
+  strlcpy(out.condition, _condition(out.code), sizeof(out.condition));
+  strlcpy(out.hint, doc["hint"] | "", sizeof(out.hint));
+  out.moon_phase = doc["moon_phase"]    | 0.0f;
+  out.sunrise    = _todayAt(doc["sunrise"] | "");
+  out.sunset     = _todayAt(doc["sunset"]  | "");
+
+  out.hour_count = 0;
+  for (JsonObject h : doc["hourly"].as<JsonArray>()) {
+    if (out.hour_count >= FORECAST_HOURS) break;
+    HourForecast &f = out.hours[out.hour_count++];
+    f.hour     = atoi(h["time"] | "0");
+    f.temp_c   = (int8_t)roundf(h["temperature_c"] | 0.0f);
+    f.rain_pct = h["rain_pct"] | 0;
+    f.icon     = _icon(h["code"] | -1);
+    f.is_night = !(h["is_day"] | true);
+  }
+  out.from_backend = true;
+  out.valid        = true;
+  Serial.printf("[weather] backend: %.1fC %s, radar %.1f mm/h, hint \"%s\"\n",
+                out.temp_c, out.condition, doc["rain_mm_h"] | -1.0f, out.hint);
+  return true;
+}
+
+static bool _fetchDirect(Weather &out);
+
 bool fetchWeather(Weather &out) {
+  return _fetchFromBackend(out) || _fetchDirect(out);
+}
+
+static bool _fetchDirect(Weather &out) {
   char url[448];
   snprintf(url, sizeof(url),
     "https://api.open-meteo.com/v1/forecast"
@@ -118,6 +181,8 @@ bool fetchWeather(Weather &out) {
     f.is_night = (h["is_day"][i] | 1) == 0;
   }
   out.valid     = true;
+  out.from_backend = false;
+  out.hint[0]   = 0;
 
   Serial.printf("[weather] %.1fC feels %.1fC  wind %dkm/h  hum %d%%  code %d (%s)  night=%d  moon=%.2f\n",
                 out.temp_c, out.feels_c, out.wind_kmh, out.humidity,

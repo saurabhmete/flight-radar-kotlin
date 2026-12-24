@@ -18,7 +18,11 @@ data class WeatherDto(
     @SerialName("moon_phase") val moonPhase: Double,
     @SerialName("updated_at") val updatedAt: Long,
     /** The next hours, not including the current one. */
-    val hourly: List<HourDto> = emptyList()
+    val hourly: List<HourDto> = emptyList(),
+    /** Measured by rain radar; null when the radar is unavailable. */
+    @SerialName("rain_mm_h") val rainMmH: Double? = null,
+    /** The next change worth knowing, e.g. "Rain in 20 min". Empty if there is none. ASCII only. */
+    val hint: String = ""
 )
 
 @Serializable

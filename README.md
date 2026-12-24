@@ -153,7 +153,7 @@ Returns flights passing the visibility model, fully enriched. Each flight includ
 All clients share one OpenSky snapshot, and positions are projected forward along each track to the time of the request.
 
 ### `GET /api/weather`
-Current weather at the observer (Open-Meteo, no key, cached 10 min), including cloud cover, sunrise/sunset, moon phase and the next six hours. `503` if unavailable.
+Current weather at the observer (Open-Meteo, cached 10 min), corrected by DWD rain radar via Bright Sky (cached 5 min, Germany only). Neither needs a key. `rain_mm_h` is the radar reading and `hint` the next change, such as `Rain in 20 min`. Also includes cloud cover, sunrise/sunset, moon phase and the next six hours. `503` if unavailable.
 
 ### `GET /api/image/proxy?u=<url>&w=<px>&h=<px>`
 Resized JPEG of an aircraft photo or album cover for the ESP32. Allowlisted hosts only.
