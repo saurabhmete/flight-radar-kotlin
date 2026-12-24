@@ -47,6 +47,11 @@
 // POSIX timezone string (default: Germany)
 #define TIMEZONE  "CET-1CEST,M3.5.0,M10.5.0/3"
 
+// ── Wireless updates ──────────────────────────────────────────────────────────
+// At least 8 characters. Remove the line to disable wireless updates.
+#define OTA_PASSWORD  "choose_a_password"
+#define OTA_HOSTNAME  "flight-display"      // reachable as flight-display.local
+
 // ── App ───────────────────────────────────────────────────────────────────────
 #define FETCH_INTERVAL_MS  15000UL   // refresh every 15 s (matches web)
 #define MAX_FLIGHTS        3         // 1 primary + 2 compact

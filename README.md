@@ -22,7 +22,7 @@ Unlike generic flight trackers that show everything within a radius, this system
 The `arduino/` directory contains a standalone ESP32 sketch for the **Waveshare JC3248W535C** (3.5", 320×480, AXS15231B QSPI). It connects to the same RPi backend over WiFi and renders the same data on a physical display.
 
 ### What it shows
-The display cycles through three screens automatically:
+The display picks one of three screens automatically (swipe to switch by hand, see [arduino/README.md](arduino/README.md) for all gestures):
 
 | Priority | Screen | Shown when |
 |---|---|---|
@@ -30,7 +30,7 @@ The display cycles through three screens automatically:
 | 2 | **Flights** | Spotify paused/stopped + flights overhead |
 | 3 | **Weather** | Spotify paused/stopped + no flights |
 
-- **Now Playing** — full-width album art (280px), song title, artist, album name, live progress bar updating every second
+- **Now Playing** — full-width album art (280px), song title, artist, album name, live progress bar updating every second, touch playback controls
 - **Flights** — primary card (callsign, route, operator, aircraft photo, altitude/speed/distance) + two compact cards + mini radar
 - **Weather** — temperature, feels like, condition icon, wind/humidity, moon phase at night (open-meteo + NTP)
 
@@ -46,7 +46,7 @@ The display cycles through three screens automatically:
 ### Setup
 1. Copy `arduino/flight_radar_display/config.h.example` → `config.h`
 2. Fill in your WiFi credentials, RPi IP, and Spotify credentials (see below)
-3. Flash with Arduino IDE (ESP32 board package, Arduino_GFX_Library, ArduinoJson, JPEGDEC)
+3. Install the ESP32 board package, Arduino_GFX_Library, ArduinoJson and JPEGDEC, then flash once with `arduino/flash.sh usb`. Later updates go over WiFi with `arduino/flash.sh ota`
 
 ```cpp
 #define WIFI_SSID             "YourNetwork"

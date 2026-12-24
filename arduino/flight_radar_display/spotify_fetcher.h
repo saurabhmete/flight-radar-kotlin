@@ -18,7 +18,8 @@ bool spotifyRefreshToken();
 // Fetch now-playing. Returns false on network error. out.valid=false means nothing playing.
 bool fetchNowPlaying(SpotifyTrack &out);
 
-void spotifyPlay();
-void spotifyPause();
-void spotifyNext();
-void spotifyPrev();
+// Return true when Spotify accepted the command.
+bool spotifyPlay();
+bool spotifyPause();
+bool spotifyNext();
+bool spotifyPrev();

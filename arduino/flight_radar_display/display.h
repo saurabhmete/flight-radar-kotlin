@@ -69,6 +69,9 @@ inline void displayInit() {
   _gfx->flush();
 }
 
+// Set when something else drew over the screen and loop() has to repaint it.
+static bool displayInvalidated = false;
+
 // ── JPEG image loader ─────────────────────────────────────────────────────────
 static JPEGDEC    _jpeg;
 static uint16_t  *_imgBuf  = nullptr;
@@ -335,6 +338,22 @@ inline void showStatus(const char *msg) {
   _gfx->flush();
 }
 
+// Shown while a wireless update is being written.
+inline void showUpdateProgress(int pct) {
+  _gfx->fillScreen(C_BG);
+  _gfx->setTextColor(C_ACCENT);
+  _gfx->setTextSize(2);
+  _gfx->setCursor(100, 200);
+  _gfx->print("Updating");
+  _gfx->fillRoundRect(40, 236, 240, 8, 3, C_BORDER);
+  if (pct > 2) _gfx->fillRoundRect(40, 236, 240 * pct / 100, 8, 3, C_ACCENT);
+  _gfx->setTextColor(C_DIM3);
+  _gfx->setTextSize(1);
+  _gfx->setCursor(88, 256);
+  _gfx->print("do not turn off power");
+  _gfx->flush();
+}
+
 // ── Primary card (tall, first flight) ────────────────────────────────────────
 static void _drawPrimaryCard(const Flight &f) {
   int cx = CARD_X, cy = PRIMARY_Y, cw = CARD_W, ch = PRIMARY_H;
@@ -528,7 +547,7 @@ static void _drawCompactCard(const Flight &f, int cardY) {
 }
 
 // ── Full render ───────────────────────────────────────────────────────────────
-inline void renderFlights(const Flight *flights, int count) {
+inline void renderFlights(const Flight *flights, int count, bool feedOk) {
   _gfx->fillScreen(C_BG);
 
   // ── Header ───────────────────────────────────────────────────────────────
@@ -553,6 +572,13 @@ inline void renderFlights(const Flight *flights, int count) {
   _gfx->drawLine(0, HEADER_H - 1, SCREEN_W, HEADER_H - 1, C_BORDER);
 
   // ── Cards ─────────────────────────────────────────────────────────────────
+  if (count == 0) {
+    const char *msg = feedOk ? "No flights overhead" : "Flight data offline";
+    _gfx->setTextColor(C_DIM3);
+    _gfx->setTextSize(2);
+    _gfx->setCursor((SCREEN_W - (int)strlen(msg) * 12) / 2, 220);
+    _gfx->print(msg);
+  }
   if (count >= 1) _drawPrimaryCard(flights[0]);
   if (count >= 2) _drawCompactCard(flights[1], COMPACT1_Y);
   if (count >= 3) _drawCompactCard(flights[2], COMPACT2_Y);
@@ -712,9 +738,9 @@ static void _drawWeatherIcon(int cx, int cy, int r, WeatherIcon icon) {
   }
 }
 
-// Full weather screen rendered when no flights are overhead.
+// Full weather screen, shown when no flights are overhead or when picked by swiping.
 // feedOk=false means we don't know what is overhead, so don't claim the area is clear.
-inline void renderWeather(const Weather &w, bool feedOk) {
+inline void renderWeather(const Weather &w, bool feedOk, int flightCount) {
   _gfx->fillScreen(C_BG);
 
   // ── Header (same as flight screen) ─────────────────────────────────────
@@ -727,7 +753,9 @@ inline void renderWeather(const Weather &w, bool feedOk) {
   _gfx->setCursor(8, 24);
   char statusLine[40], clock[8];
   _clockStr(clock, sizeof(clock));
-  snprintf(statusLine, sizeof(statusLine), "%s | %s", feedOk ? "no flights" : "flight data offline", clock);
+  if (!feedOk)              snprintf(statusLine, sizeof(statusLine), "flight data offline | %s", clock);
+  else if (flightCount > 0) snprintf(statusLine, sizeof(statusLine), "%d overhead | %s", flightCount, clock);
+  else                      snprintf(statusLine, sizeof(statusLine), "no flights | %s", clock);
   _gfx->print(statusLine);
 
   // Moon phase in top-right when it's night (mirrors radar position on flight screen)
@@ -823,6 +851,7 @@ inline void renderWeather(const Weather &w, bool feedOk) {
 //  y=382–387  album name  (SIZE 1, dim, centred)
 //  y=400–405  progress bar
 //  y=409–417  time labels
+//  y=430–474  previous / play-pause / next buttons
 
 #define MUSIC_ART_Y   60
 #define MUSIC_ART_H  280
@@ -830,6 +859,8 @@ inline void renderWeather(const Weather &w, bool feedOk) {
 #define MUSIC_BAR_H    5
 #define MUSIC_BAR_X   12
 #define MUSIC_BAR_W  (SCREEN_W - 24)
+#define MUSIC_BTN_TOP 420   // taps below this hit the buttons
+#define MUSIC_BTN_Y  452
 
 static void _musicDrawProgress(const SpotifyTrack &t) {
   _gfx->fillRoundRect(MUSIC_BAR_X, MUSIC_BAR_Y, MUSIC_BAR_W, MUSIC_BAR_H, 2, C_BORDER);
@@ -847,8 +878,36 @@ static void _musicDrawProgress(const SpotifyTrack &t) {
   _gfx->setCursor(MUSIC_BAR_X + MUSIC_BAR_W - (int)strlen(tT)*6, 409); _gfx->print(tT);
 }
 
+static void _musicDrawButtons(bool playing) {
+  const int y = MUSIC_BTN_Y, l = SCREEN_W / 6, c = SCREEN_W / 2, r = SCREEN_W * 5 / 6;
+  // Previous
+  _gfx->fillTriangle(l + 9, y - 10, l + 9, y + 10, l - 7, y, C_TEXT);
+  _gfx->fillRect(l - 11, y - 10, 3, 21, C_TEXT);
+  // Next
+  _gfx->fillTriangle(r - 9, y - 10, r - 9, y + 10, r + 7, y, C_TEXT);
+  _gfx->fillRect(r + 9, y - 10, 3, 21, C_TEXT);
+  // Play / pause
+  _gfx->fillCircle(c, y, 22, C_ACCENT);
+  if (playing) {
+    _gfx->fillRect(c - 8, y - 9, 5, 19, C_BG);
+    _gfx->fillRect(c + 4, y - 9, 5, 19, C_BG);
+  } else {
+    _gfx->fillTriangle(c - 6, y - 10, c - 6, y + 10, c + 11, y, C_BG);
+  }
+}
+
 inline void renderMusic(const SpotifyTrack &t) {
   _gfx->fillScreen(C_BG);
+
+  if (!t.valid) {   // only reachable by swiping here
+    _gfx->setTextColor(C_DIM3); _gfx->setTextSize(1);
+    _gfx->setCursor(8, 10); _gfx->print("F L I G H T  R A D A R");
+    _gfx->drawLine(0, HEADER_H - 1, SCREEN_W, HEADER_H - 1, C_BORDER);
+    _gfx->setTextSize(2);
+    _gfx->setCursor(64, 220); _gfx->print("Nothing playing");
+    _gfx->flush();
+    return;
+  }
 
   // ── Header ─────────────────────────────────────────────────────────────
   _gfx->setTextColor(C_DIM3); _gfx->setTextSize(1);
@@ -887,6 +946,7 @@ inline void renderMusic(const SpotifyTrack &t) {
 
   // ── Progress bar + times ────────────────────────────────────────────────
   _musicDrawProgress(t);
+  _musicDrawButtons(t.is_playing);
 
   _gfx->flush();
 }

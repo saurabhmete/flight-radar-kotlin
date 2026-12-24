@@ -135,20 +135,23 @@ bool fetchNowPlaying(SpotifyTrack &out) {
 
 // ── Playback controls ─────────────────────────────────────────────────────────
 
-static void _cmd(bool usePost, const char *path) {
-  if (!_ensureToken()) return;
+// Needs Spotify Premium; without it Spotify answers 403.
+static bool _cmd(bool usePost, const char *path) {
+  if (!_ensureToken()) return false;
   WiFiClientSecure client;
   client.setInsecure();
   HTTPClient http;
   http.begin(client, String("https://api.spotify.com/v1/me/player/") + path);
+  http.setTimeout(4000);
   http.addHeader("Authorization", String("Bearer ") + _token);
   http.addHeader("Content-Length", "0");
   int code = usePost ? http.POST("") : http.PUT("");
   Serial.printf("[spotify] %s %s -> %d\n", usePost ? "POST" : "PUT", path, code);
   http.end();
+  return code >= 200 && code < 300;
 }
 
-void spotifyPlay()  { _cmd(false, "play");     }
-void spotifyPause() { _cmd(false, "pause");    }
-void spotifyNext()  { _cmd(true,  "next");     }
-void spotifyPrev()  { _cmd(true,  "previous"); }
+bool spotifyPlay()  { return _cmd(false, "play");     }
+bool spotifyPause() { return _cmd(false, "pause");    }
+bool spotifyNext()  { return _cmd(true,  "next");     }
+bool spotifyPrev()  { return _cmd(true,  "previous"); }

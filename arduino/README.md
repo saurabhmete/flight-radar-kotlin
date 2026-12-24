@@ -40,7 +40,7 @@ ESP32-S3 3.5″ QSPI display that fetches nearby flights from the Kotlin backend
    | Board | ESP32S3 Dev Module |
    | PSRAM | OPI PSRAM |
    | Flash Size | 4MB (16MB causes a crash loop) |
-   | Partition Scheme | Huge APP (3MB No OTA/1MB SPIFFS) |
+   | Partition Scheme | Minimal SPIFFS (1.9MB APP with OTA/128KB SPIFFS) |
    | USB CDC On Boot | Enabled |
    | Upload Speed | 921600 |
 
@@ -67,6 +67,36 @@ ESP32-S3 3.5″ QSPI display that fetches nearby flights from the Kotlin backend
    esptool.py --chip esp32s3 erase_flash   # only if you want a clean slate
    ```
 
+## Wireless updates
+
+`flash.sh` builds with the right board settings and flashes. It uses the `arduino-cli` that ships with the Arduino IDE.
+
+1. Set `OTA_PASSWORD` in `config.h` (8+ characters).
+2. Flash **once over USB**, because the partition layout changes: `./flash.sh usb`
+3. From then on:
+   ```bash
+   ./flash.sh ota                                   # on the home network
+   ./flash.sh ota 192.168.x.x --via user@rpi        # from anywhere: Tailscale SSH to the Pi, which sends it on
+   ```
+
+The display listens on UDP 3232 and connects back to TCP 45454 on the sending machine, so allow that port if the Pi or Mac has a firewall. If `flight-display.local` doesn't resolve, use the IP address shown on the display at boot.
+
+A new firmware has to run for 30 seconds before it is accepted. If it crashes or restarts earlier (including when it can't join the WiFi), the previous version comes back.
+
+**Don't serve the firmware from the backend or commit it:** the binary contains the WiFi password and Spotify credentials, and the backend is public through Tailscale Funnel.
+
+## Touch
+
+| Gesture | Where | Action |
+|---|---|---|
+| Swipe left / right | anywhere | Switch between flights, weather and music |
+| Tap | a small flight card | Show that flight in the big card |
+| Tap | album art or the centre button | Play / pause |
+| Tap | left / right button | Previous / next track |
+| Tap | header | Back to automatic |
+
+Choices return to automatic after a minute. Playback control needs Spotify Premium.
+
 ## Project structure
 
 ```
@@ -75,6 +105,8 @@ arduino/
     ├── flight_radar_display.ino   # main sketch
     ├── config.h                   # WiFi, API, pin definitions
     ├── display.h                  # GFX init + rendering
+    ├── touch.h                    # touch polling + gestures
+    ├── ota.h                      # wireless updates + rollback
     ├── wifi_client.h              # WiFi connect helper
     ├── flight_fetcher.h           # Flight struct
     └── flight_fetcher.cpp         # HTTP + JSON parsing
