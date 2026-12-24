@@ -59,7 +59,14 @@ bool spotifyRefreshToken() {
 
 static bool _ensureToken() {
   if (_token[0] && millis() < _tokenExpiry) return true;
-  return spotifyRefreshToken();
+
+  // A refused login (e.g. a revoked refresh token) won't fix itself within seconds, and each
+  // attempt blocks the display, so don't retry on every poll.
+  static unsigned long failedAt = 0;
+  if (failedAt != 0 && millis() - failedAt < 60000UL) return false;
+  bool ok = spotifyRefreshToken();
+  failedAt = ok ? 0 : millis();
+  return ok;
 }
 
 // ── Now-playing ──────────────────────────────────────────────────────────────

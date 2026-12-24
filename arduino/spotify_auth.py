@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """
-One-time Spotify OAuth setup — generates the refresh_token for config.h.
+Spotify login for the display: gets a refresh token and saves it in config.h.
+Run it once for setup, and again if Spotify revokes the login.
 
 Requirements:  pip install requests
 Usage:         python3 spotify_auth.py
@@ -18,6 +19,8 @@ import urllib.parse
 import http.server
 import threading
 import base64
+import pathlib
+import re
 import sys
 
 try:
@@ -25,8 +28,30 @@ try:
 except ImportError:
     sys.exit("Install requests first:  pip install requests")
 
-CLIENT_ID     = input("Client ID:     ").strip()
-CLIENT_SECRET = input("Client Secret: ").strip()
+CONFIG = pathlib.Path(__file__).resolve().parent / "flight_radar_display" / "config.h"
+
+
+def read_define(name):
+    """Value of a #define in config.h, or None if missing or still the example text."""
+    if not CONFIG.exists():
+        return None
+    m = re.search(rf'^#define {name}\s+"(.*)"', CONFIG.read_text(), re.M)
+    return m[1] if m and m[1] and not m[1].startswith("your_") else None
+
+
+def save_defines(values):
+    """Replace the values in config.h, leaving everything else as it is."""
+    text = CONFIG.read_text()
+    for name, value in values.items():
+        text, n = re.subn(rf'^(#define {name}\s+)".*"', lambda m: f'{m[1]}"{value}"', text, flags=re.M)
+        if n != 1:
+            return False
+    CONFIG.write_text(text)
+    return True
+
+
+CLIENT_ID     = read_define("SPOTIFY_CLIENT_ID")     or input("Client ID:     ").strip()
+CLIENT_SECRET = read_define("SPOTIFY_CLIENT_SECRET") or input("Client Secret: ").strip()
 REDIRECT_URI  = "http://127.0.0.1:8888/callback"
 SCOPE         = "user-read-playback-state user-modify-playback-state"
 
@@ -86,8 +111,15 @@ data = r.json()
 if "refresh_token" not in data:
     sys.exit(f"Token exchange failed: {data}")
 
-print("── Add these lines to arduino/flight_radar_display/config.h ──────────────")
-print(f'#define SPOTIFY_CLIENT_ID     "{CLIENT_ID}"')
-print(f'#define SPOTIFY_CLIENT_SECRET "{CLIENT_SECRET}"')
-print(f'#define SPOTIFY_REFRESH_TOKEN "{data["refresh_token"]}"')
-print("────────────────────────────────────────────────────────────────────────────")
+new_values = {
+    "SPOTIFY_CLIENT_ID":     CLIENT_ID,
+    "SPOTIFY_CLIENT_SECRET": CLIENT_SECRET,
+    "SPOTIFY_REFRESH_TOKEN": data["refresh_token"],
+}
+if CONFIG.exists() and save_defines(new_values):
+    print(f"Saved the new login in {CONFIG}")
+    print("Now send it to the display:  ./flash.sh ota")
+else:
+    print(f"Could not update {CONFIG}. Add these lines to it yourself:\n")
+    for name, value in new_values.items():
+        print(f'#define {name} "{value}"')
