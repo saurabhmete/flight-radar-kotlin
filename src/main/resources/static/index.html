@@ -16,7 +16,10 @@
         <div class="wordmark">FLIGHT RADAR</div>
         <div class="tagline" id="status">loading…</div>
       </div>
-      <canvas id="radar" class="radar"></canvas>
+      <div class="radar-wrap" id="radar-wrap">
+        <canvas id="radar" class="radar"></canvas>
+        <div class="radar-sweep" aria-hidden="true"></div>
+      </div>
     </header>
 
     <main id="flights" class="flights"></main>

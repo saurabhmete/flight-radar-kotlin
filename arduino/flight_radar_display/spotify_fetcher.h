@@ -2,7 +2,7 @@
 #include <Arduino.h>
 
 struct SpotifyTrack {
-  char     title[64];
+  char     title[128];
   char     artist[64];
   char     album[64];
   char     art_url[320];   // proxied through the backend

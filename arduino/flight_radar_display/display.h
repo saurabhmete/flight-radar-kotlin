@@ -49,13 +49,25 @@ static Arduino_DataBus *_bus     = nullptr;
 static Arduino_GFX     *_display = nullptr;
 static Arduino_Canvas  *_gfx     = nullptr;
 
+static SemaphoreHandle_t _imgLock = nullptr;
+
+// Fade the backlight, used when switching screens.
+inline void backlightFade(bool on) {
+  for (int i = 1; i <= 16; i++) {
+    int v = i * 16 - 1;
+    ledcWrite(LCD_BL, on ? v : 255 - v);
+    delay(on ? 9 : 5);
+  }
+}
+
 inline void displayInit() {
   if (!psramFound()) {
     Serial.println("[display] ERROR: PSRAM not found — canvas needs PSRAM. Check board settings.");
   }
 
-  pinMode(LCD_BL, OUTPUT);
-  digitalWrite(LCD_BL, HIGH);
+  ledcAttach(LCD_BL, 5000, 8);
+  ledcWrite(LCD_BL, 255);
+  _imgLock = xSemaphoreCreateMutex();
 
   _bus     = new Arduino_ESP32QSPI(LCD_CS, LCD_CLK, LCD_D0, LCD_D1, LCD_D2, LCD_D3);
   _display = new Arduino_AXS15231B(_bus, GFX_NOT_DEFINED, 0, false, SCREEN_W, SCREEN_H);
@@ -74,54 +86,94 @@ static bool displayInvalidated = false;
 
 // ── JPEG image loader ─────────────────────────────────────────────────────────
 static JPEGDEC    _jpeg;
-static uint16_t  *_imgBuf  = nullptr;
-static int        _imgBufW, _imgBufH;
+// Being decoded; only touched by the network task.
+static uint16_t  *_decBuf  = nullptr;
+static int        _decW, _decH;
 
-// Collect each MCU block into a flat PSRAM pixel buffer (stride = _imgBufW).
+// Collect each MCU block into a flat PSRAM pixel buffer (stride = _decW).
 // Drawing happens once after decode — avoids all per-block stride/timing issues.
 static int _jpegCb(JPEGDRAW *d) {
-  if (!_imgBuf) return 0;
-  int cols = min((int)d->iWidth, _imgBufW - (int)d->x);
+  if (!_decBuf) return 0;
+  int cols = min((int)d->iWidth, _decW - (int)d->x);
   if (cols <= 0) return 1;
   for (int row = 0; row < (int)d->iHeight; row++) {
-    if ((int)(d->y + row) >= _imgBufH) break;
-    memcpy(&_imgBuf[(d->y + row) * _imgBufW + d->x],
+    if ((int)(d->y + row) >= _decH) break;
+    memcpy(&_decBuf[(d->y + row) * _decW + d->x],
            d->pPixels + row * d->iWidth,
            cols * sizeof(uint16_t));
   }
   return 1;
 }
 
-// The last decoded image stays in _imgBuf (PSRAM), so a plane that is still overhead on the
-// next refresh is redrawn instantly instead of being downloaded and decoded again.
-static char _imgUrl[320] = {};
+// The screen asks for an image by URL; the network task downloads and decodes it and then
+// swaps it in here (guarded by _imgLock). The last one is kept, so it redraws instantly.
+static uint16_t *_imgBuf = nullptr;
+static int       _imgBufW, _imgBufH;
+static char      _imgUrl[320]  = {};         // what _imgBuf shows
+static char      _imgWant[320] = {};         // what the screen wants
+static unsigned long _imgRetryAt = 0;        // after a failure; 0 = right away
+static volatile uint32_t imageVersion = 0;   // changes when a new image is ready
 
-static bool _imageCached(const char *url) {
-  return _imgBuf && strcmp(url, _imgUrl) == 0;
-}
+#define IMAGE_MAX_W SCREEN_W
+#define IMAGE_MAX_H 280
 
-static bool _loadImage(const char *url, int maxW, int maxH);
-
-// Draw the JPEG at url centred in box (x,y,maxW,maxH), downloading it only if needed.
-// Returns true on success. Uses ps_malloc — requires PSRAM.
-static bool _drawImageFromUrl(const char *url, int x, int y, int maxW, int maxH) {
+// Draw the image centred in box (x,y,maxW,maxH). If it isn't loaded yet, request it and
+// return false; imageVersion changes once it is there.
+static bool _drawImage(const char *url, int x, int y, int maxW, int maxH) {
   if (!url || !url[0]) return false;
-  if (!_imageCached(url) && !_loadImage(url, maxW, maxH)) return false;
-
-  int w = min(_imgBufW, maxW), h = min(_imgBufH, maxH);
-  int dstX = x + (maxW - w) / 2;
-  for (int row = 0; row < h; row++)
-    for (int col = 0; col < w; col++)
-      _gfx->writePixel(dstX + col, y + row, _imgBuf[row * _imgBufW + col]);
-  return true;
+  xSemaphoreTake(_imgLock, portMAX_DELAY);
+  bool ready = _imgBuf && strcmp(url, _imgUrl) == 0;
+  if (ready) {
+    int w = min(_imgBufW, maxW), h = min(_imgBufH, maxH);
+    int dstX = x + (maxW - w) / 2;
+    for (int row = 0; row < h; row++)
+      for (int col = 0; col < w; col++)
+        _gfx->writePixel(dstX + col, y + row, _imgBuf[row * _imgBufW + col]);
+  }
+  if (strcmp(url, _imgWant) != 0) {
+    strlcpy(_imgWant, url, sizeof(_imgWant));
+    _imgRetryAt = 0;
+  }
+  xSemaphoreGive(_imgLock);
+  return ready;
 }
 
-// Download and decode into _imgBuf, replacing the previous image.
-static bool _loadImage(const char *url, int maxW, int maxH) {
-  free(_imgBuf);
-  _imgBuf = nullptr;
-  _imgUrl[0] = 0;
+// ── Called from the network task ──
+static bool _decodeImage(const char *url, int maxW, int maxH);
 
+inline bool imageLoadPending() {
+  xSemaphoreTake(_imgLock, portMAX_DELAY);
+  bool p = _imgWant[0] && strcmp(_imgWant, _imgUrl) != 0 &&
+           (_imgRetryAt == 0 || (long)(millis() - _imgRetryAt) >= 0);
+  xSemaphoreGive(_imgLock);
+  return p;
+}
+
+inline void imageLoad() {
+  static char url[sizeof(_imgWant)];
+  xSemaphoreTake(_imgLock, portMAX_DELAY);
+  strcpy(url, _imgWant);
+  xSemaphoreGive(_imgLock);
+
+  bool ok = _decodeImage(url, IMAGE_MAX_W, IMAGE_MAX_H);
+
+  xSemaphoreTake(_imgLock, portMAX_DELAY);
+  if (ok) {
+    free(_imgBuf);
+    _imgBuf  = _decBuf;
+    _imgBufW = _decW;
+    _imgBufH = _decH;
+    _decBuf  = nullptr;
+    strcpy(_imgUrl, url);
+    imageVersion = imageVersion + 1;
+  } else if (strcmp(url, _imgWant) == 0) {
+    _imgRetryAt = millis() + 30000UL;
+  }
+  xSemaphoreGive(_imgLock);
+}
+
+// Download and decode into _decBuf. Uses ps_malloc — requires PSRAM.
+static bool _decodeImage(const char *url, int maxW, int maxH) {
   // Use WiFiClientSecure for HTTPS image URLs (Spotify CDN), plain for HTTP
   bool isHttps = strncmp(url, "https://", 8) == 0;
   WiFiClientSecure secureClient;
@@ -173,30 +225,29 @@ static bool _loadImage(const char *url, int maxW, int maxH) {
   int scale = (flags == JPEG_SCALE_QUARTER) ? 4 :
               (flags == JPEG_SCALE_HALF)    ? 2 : 1;
 
-  _imgBufW = min(iw / scale, maxW);
-  _imgBufH = min(ih / scale, maxH);
-  _imgBuf  = (uint16_t*)ps_malloc(_imgBufW * _imgBufH * sizeof(uint16_t));
-  if (!_imgBuf) {
+  _decW = min(iw / scale, maxW);
+  _decH = min(ih / scale, maxH);
+  _decBuf  = (uint16_t*)ps_malloc(_decW * _decH * sizeof(uint16_t));
+  if (!_decBuf) {
     Serial.println("[img] ps_malloc imgBuf failed");
     _jpeg.close(); free(buf); return false;
   }
-  memset(_imgBuf, 0, _imgBufW * _imgBufH * sizeof(uint16_t));
+  memset(_decBuf, 0, _decW * _decH * sizeof(uint16_t));
 
   bool decoded = _jpeg.decode(0, 0, flags);
   _jpeg.close();
   free(buf);
-  if (!decoded) { free(_imgBuf); _imgBuf = nullptr; return false; }
+  if (!decoded) { free(_decBuf); _decBuf = nullptr; return false; }
 
   // JPEGDEC produces fully-saturated green (R<4, G>48, B<4) artifacts in some
   // decoded pixels. Real image greens always contain red/blue. Replace with
   // the left neighbour so the lines disappear without affecting real colours.
-  for (int i = 0; i < _imgBufW * _imgBufH; i++) {
-    uint16_t p = _imgBuf[i];
+  for (int i = 0; i < _decW * _decH; i++) {
+    uint16_t p = _decBuf[i];
     if (((p >> 11) & 0x1F) < 4 && ((p >> 5) & 0x3F) > 48 && (p & 0x1F) < 4)
-      _imgBuf[i] = (i > 0) ? _imgBuf[i - 1] : 0x0000;
+      _decBuf[i] = (i > 0) ? _decBuf[i - 1] : 0x0000;
   }
 
-  strncpy(_imgUrl, url, sizeof(_imgUrl) - 1);
   return true;
 }
 
@@ -280,31 +331,52 @@ static void _drawRoute(int x, int y, const char *dep, const char *arr, int w) {
 }
 
 // ── Mini radar (top-right of header) ─────────────────────────────────────────
-// cx,cy = centre; r = radius; flights array for dot positions
-static void _drawRadar(int cx, int cy, int r, const Flight *f, int count) {
-  // Background circle
-  _gfx->fillCircle(cx, cy, r, 0x0841);
-  _gfx->drawCircle(cx, cy, r, C_BORDER);
+#define RADAR_CX 280
+#define RADAR_CY  34
+#define RADAR_R   22
 
-  // Range rings at 1/4, 1/2 and 3/4 of full scale
-  for (int q = 1; q <= 3; q++) _gfx->drawCircle(cx, cy, r * q / 4, C_BORDER);
+// Seconds for animations. Wraps hourly to keep float precision.
+static float _animT() { return (millis() % 3600000UL) / 1000.0f; }
 
-  // Cross-hairs
+// Mix two RGB565 colours, f = 0..1
+static uint16_t _mix(uint16_t a, uint16_t b, float f) {
+  int r = (a >> 11) + (int)(((b >> 11) - (a >> 11)) * f);
+  int g = ((a >> 5) & 63) + (int)((((b >> 5) & 63) - ((a >> 5) & 63)) * f);
+  int l = (a & 31) + (int)(((b & 31) - (a & 31)) * f);
+  return (uint16_t)(r << 11 | g << 5 | l);
+}
+
+// dataAt = millis() when the positions were received; planes keep moving from there.
+static void _drawRadar(const Flight *f, int count, unsigned long dataAt) {
+  const int cx = RADAR_CX, cy = RADAR_CY, r = RADAR_R;
+  const uint16_t bg = 0x0841;
+  _gfx->fillCircle(cx, cy, r, bg);
+
+  // Rotating sweep with a fading tail, one turn every 4 s
+  float head = _animT() * (float)M_PI / 2.0f;
+  for (int i = 23; i >= 0; i--) {
+    float a = head - i * 0.035f;
+    _gfx->drawLine(cx, cy, cx + (int)roundf(sinf(a) * (r - 1)), cy - (int)roundf(cosf(a) * (r - 1)),
+                   _mix(C_ACCENT, bg, 0.45f + 0.55f * i / 23));
+  }
+
+  // Outline, range rings at 1/4, 1/2 and 3/4 of full scale, cross-hairs
+  for (int q = 1; q <= 4; q++) _gfx->drawCircle(cx, cy, r * q / 4, C_BORDER);
   _gfx->drawLine(cx - r, cy, cx + r, cy, C_BORDER);
   _gfx->drawLine(cx, cy - r, cx, cy + r, C_BORDER);
 
-  // Flight dots
+  float hours = min(millis() - dataAt, 60000UL) / 3600000.0f;
   for (int i = 0; i < count; i++) {
-    float fr  = fminf((f[i].distance_km / radarRangeKm) * r, r - 3.0f);
-    float rad = f[i].bearing * M_PI / 180.0f;
-    int fx = cx + (int)(fr * sinf(rad));
-    int fy = cy - (int)(fr * cosf(rad));
-    uint16_t c = (i == 0) ? C_ACCENT : C_DIM3;
-    _gfx->fillCircle(fx, fy, 3, c);
+    float b = f[i].bearing * M_PI / 180.0f, h = f[i].heading * M_PI / 180.0f;
+    float east  = f[i].distance_km * sinf(b) + f[i].speed * hours * sinf(h);
+    float north = f[i].distance_km * cosf(b) + f[i].speed * hours * cosf(h);
+    float px = east / radarRangeKm * r, py = north / radarRangeKm * r;
+    float len = sqrtf(px * px + py * py);
+    if (len > r - 3) { px *= (r - 3) / len; py *= (r - 3) / len; }
+    _gfx->fillCircle(cx + (int)roundf(px), cy - (int)roundf(py), i == 0 ? 3 : 2, i == 0 ? C_ACCENT : C_TEXT);
   }
 
-  // Observer dot (amber, centre)
-  _gfx->fillCircle(cx, cy, 3, C_ACCENT);
+  _gfx->fillCircle(cx, cy, 1, C_TEXT);   // observer
 }
 
 // ── Splash screen ─────────────────────────────────────────────────────────────
@@ -367,9 +439,7 @@ static void _drawPrimaryCard(const Flight &f) {
   bool hasImage = false;
   if (f.image_url[0]) {
     _gfx->fillRect(cx + 1, cy + 1, cw - 2, IMAGE_H - 1, 0x0841);
-    // Show the placeholder before we block on HTTP (not needed for a cached image)
-    if (!_imageCached(f.image_url)) _gfx->flush();
-    hasImage = _drawImageFromUrl(f.image_url, cx + 1, cy + 1, cw - 2, IMAGE_H - 1);
+    hasImage = _drawImage(f.image_url, cx + 1, cy + 1, cw - 2, IMAGE_H - 1);
     if (!hasImage) {
       // Draw aircraft type text as fallback inside placeholder
       _gfx->setTextColor(C_DIM2);
@@ -547,7 +617,7 @@ static void _drawCompactCard(const Flight &f, int cardY) {
 }
 
 // ── Full render ───────────────────────────────────────────────────────────────
-inline void renderFlights(const Flight *flights, int count, bool feedOk) {
+inline void renderFlights(const Flight *flights, int count, bool feedOk, unsigned long dataAt) {
   _gfx->fillScreen(C_BG);
 
   // ── Header ───────────────────────────────────────────────────────────────
@@ -566,7 +636,7 @@ inline void renderFlights(const Flight *flights, int count, bool feedOk) {
   _gfx->print(statusLine);
 
   // Mini radar (top-right)
-  _drawRadar(280, 34, 22, flights, count);
+  _drawRadar(flights, count, dataAt);
 
   // Header separator
   _gfx->drawLine(0, HEADER_H - 1, SCREEN_W, HEADER_H - 1, C_BORDER);
@@ -582,6 +652,12 @@ inline void renderFlights(const Flight *flights, int count, bool feedOk) {
   if (count >= 1) _drawPrimaryCard(flights[0]);
   if (count >= 2) _drawCompactCard(flights[1], COMPACT1_Y);
   if (count >= 3) _drawCompactCard(flights[2], COMPACT2_Y);
+  _gfx->flush();
+}
+
+// One animation frame: only the radar moves.
+inline void animateFlights(const Flight *flights, int count, unsigned long dataAt) {
+  _drawRadar(flights, count, dataAt);
   _gfx->flush();
 }
 
@@ -603,7 +679,7 @@ static void _wCloud(int cx, int cy, int w, int h, uint16_t col) {
 static void _drawMoon(int cx, int cy, int r, float phase) {
   uint16_t moonCol = 0xDEFB;   // warm off-white
 
-  _gfx->fillCircle(cx, cy, r, C_BG);
+  _gfx->fillCircle(cx, cy, r, C_BORDER);
   _gfx->drawCircle(cx, cy, r, C_DIM2);
 
   float phi = phase * 2.0f * M_PI;
@@ -626,19 +702,19 @@ static void _drawMoon(int cx, int cy, int r, float phase) {
   }
 }
 
-// Sun: filled amber circle + 8 thick rays
-static void _wSun(int cx, int cy, int r) {
+// Sun: filled amber circle + 8 thick rays that slowly turn and breathe
+static void _wSun(int cx, int cy, int r, float t) {
   int disk = r * 4 / 9;
   _gfx->fillCircle(cx, cy, disk, C_ACCENT);
   for (int i = 0; i < 8; i++) {
-    float a = i * M_PI / 4.0f;
-    int x1 = cx + (int)(cosf(a) * (disk + 5));
-    int y1 = cy + (int)(sinf(a) * (disk + 5));
-    int x2 = cx + (int)(cosf(a) * r);
-    int y2 = cy + (int)(sinf(a) * r);
-    _gfx->drawLine(x1 - 1, y1, x2 - 1, y2, C_ACCENT);
-    _gfx->drawLine(x1,     y1, x2,     y2, C_ACCENT);
-    _gfx->drawLine(x1 + 1, y1, x2 + 1, y2, C_ACCENT);
+    float a   = i * M_PI / 4.0f + t * 0.25f;
+    float len = r * (0.92f + 0.08f * sinf(t * 2.0f + (i % 2) * M_PI));
+    float ca = cosf(a), sa = sinf(a);
+    for (int k = -1; k <= 1; k++) {   // offset sideways for thickness at any angle
+      float ox = -sa * k, oy = ca * k;
+      _gfx->drawLine(cx + (int)roundf(ca * (disk + 5) + ox), cy + (int)roundf(sa * (disk + 5) + oy),
+                     cx + (int)roundf(ca * len + ox),        cy + (int)roundf(sa * len + oy), C_ACCENT);
+    }
   }
 }
 
@@ -662,79 +738,115 @@ static void _wLightning(int cx, int cy, int w, int h) {
                      cx + w / 2 - 4, cy + h / 2, C_ACCENT);
 }
 
-// Draw the large weather icon centred at (cx, cy), outer radius r
-static void _drawWeatherIcon(int cx, int cy, int r, WeatherIcon icon) {
-  switch (icon) {
+// Area that is redrawn on every animation frame, between the title and the temperature
+#define SCENE_Y   80
+#define SCENE_H  178
+#define SCENE_CX 160
+#define SCENE_CY 170
 
+// Repeatable pseudo-random number 0..1 for particle i
+static float _rnd(int i, int salt) {
+  uint32_t h = (uint32_t)i * 374761393u + (uint32_t)salt * 668265263u;
+  h = (h ^ (h >> 13)) * 1274126177u;
+  return ((h ^ (h >> 16)) & 0xFFFF) / 65536.0f;
+}
+
+static float _frac(float v) { return v - floorf(v); }
+
+// Evenly spread 0..1 without looking regular (golden ratio), so particles don't clump.
+static float _spread(int i) { return _frac((i + 0.5f) * 0.618034f); }
+
+// Drops fall from inside the cloud to the bottom of the scene.
+static void _wRain(float t, int count, int len, float speed, uint16_t col) {
+  const int top = SCENE_CY - 5, bottom = SCENE_Y + SCENE_H - 2;
+  for (int i = 0; i < count; i++) {
+    float p = _frac(t * speed * (0.8f + 0.4f * _rnd(i, 1)) + _rnd(i, 2));
+    int y = top + (int)(p * (bottom - len - top));
+    int x = SCENE_CX - 50 + (int)(_spread(i) * 108) - (int)(p * 22);
+    _gfx->drawLine(x, y, x - len / 3, y + len, col);
+    _gfx->drawLine(x + 1, y, x + 1 - len / 3, y + len, col);
+  }
+}
+
+static void _wSnow(float t) {
+  const int top = SCENE_CY - 5, bottom = SCENE_Y + SCENE_H - 8;
+  for (int i = 0; i < 12; i++) {
+    float p = _frac(t * 0.16f * (0.7f + 0.6f * _rnd(i, 1)) + _rnd(i, 2));
+    int y = top + (int)(p * (bottom - top));
+    int x = SCENE_CX - 54 + (int)(_spread(i) * 108) + (int)(6 * sinf(t * 1.5f + i));
+    _wFlake(x, y, 3 + i % 3 * 2, C_SNOW);
+  }
+}
+
+static void _wStars(float t) {
+  for (int i = 0; i < 26; i++) {
+    int x = 14 + (int)(_rnd(i, 4) * 292), y = SCENE_Y + 6 + (int)(_rnd(i, 5) * (SCENE_H - 12));
+    float b = 0.5f + 0.5f * sinf(t * (0.8f + _rnd(i, 6) * 1.6f) + i);
+    _gfx->fillCircle(x, y, i % 5 == 0 ? 1 : 0, _mix(C_BORDER, C_TEXT, b));
+  }
+}
+
+// One frame of the animated weather picture. Clears its own area first.
+static void _drawWeatherScene(const Weather &w, float t) {
+  const int cx = SCENE_CX, cy = SCENE_CY, r = 65;
+  const int drift = (int)roundf(7 * sinf(t * 0.5f));
+  _gfx->fillRect(0, SCENE_Y, SCREEN_W, SCENE_H, C_BG);
+
+  switch (w.icon) {
     case WEATHER_CLEAR:
-      _wSun(cx, cy, r);
+      if (w.is_night) { _wStars(t); _drawMoon(cx, cy, 46, w.moon_phase); }
+      else            _wSun(cx, cy, r + 8, t);
       break;
 
     case WEATHER_PARTLY:
-      // Small sun top-right, cloud bottom-left overlapping
-      _wSun(cx + r / 4, cy - r / 5, r * 3 / 5);
-      _wCloud(cx - r / 6, cy + r / 5, r * 3 / 2, r * 3 / 4, C_CLOUD);
+      if (w.is_night) { _wStars(t); _drawMoon(cx + 24, cy - 22, 34, w.moon_phase); }
+      else            _wSun(cx + 20, cy - 18, 52, t);
+      _wCloud(cx - 14 + drift, cy + 24, 104, 46, C_CLOUD);
       break;
 
     case WEATHER_CLOUDY:
-      _wCloud(cx, cy, r * 2, r, C_CLOUD);
+      _wCloud(cx + 34 - drift, cy - 14, 96, 44, C_FOG);
+      _wCloud(cx - 10 + drift, cy + 18, 130, 60, C_CLOUD);
       break;
 
-    case WEATHER_FOG: {
-      // 5 horizontal rounded bars
-      int barH = 8, gap = 14;
-      for (int i = 0; i < 5; i++) {
-        int y = cy - 28 + i * gap;
-        int w2 = r * 2 - i * 10;
-        _gfx->fillRoundRect(cx - w2 / 2, y, w2, barH, 4, C_FOG);
+    case WEATHER_FOG:
+      for (int i = 0; i < 6; i++) {
+        int w2 = 150 - abs(i - 2) * 14;
+        int x  = cx - w2 / 2 + (int)(14 * sinf(t * 0.6f + i * 1.1f));
+        _gfx->fillRoundRect(x, cy - 44 + i * 16, w2, 8, 4, i % 2 ? C_FOG : C_DIM2);
       }
       break;
-    }
 
     case WEATHER_DRIZZLE:
-      _wCloud(cx, cy - r / 4, r * 2, r * 3 / 4, C_CLOUD);
-      // 3 short drop lines
-      for (int i = 0; i < 3; i++) {
-        int x = cx - 22 + i * 22;
-        _gfx->drawLine(x, cy + r / 4, x - 5, cy + r / 4 + 14, C_RAIN);
-        _gfx->drawLine(x + 1, cy + r / 4, x - 4, cy + r / 4 + 14, C_RAIN);
-      }
+      _wRain(t, 9, 7, 0.8f, C_RAIN);
+      _wCloud(cx + drift, cy - 14, 130, 50, C_CLOUD);
       break;
 
     case WEATHER_RAIN:
-      _wCloud(cx, cy - r / 4, r * 2, r * 3 / 4, C_CLOUD);
-      // 5 longer diagonal drop lines
-      for (int i = 0; i < 5; i++) {
-        int x = cx - 36 + i * 18;
-        int dy = (i % 2) * 8;
-        _gfx->drawLine(x, cy + r / 4 + dy, x - 8, cy + r / 4 + dy + 22, C_RAIN);
-        _gfx->drawLine(x + 1, cy + r / 4 + dy, x - 7, cy + r / 4 + dy + 22, C_RAIN);
-      }
+      _wRain(t, 22, 15, 1.4f, C_RAIN);
+      _wCloud(cx + drift, cy - 14, 130, 50, C_CLOUD);
       break;
 
     case WEATHER_SNOW:
-      _wCloud(cx, cy - r / 4, r * 2, r * 3 / 4, C_CLOUD);
-      // 3 snowflakes below cloud
-      for (int i = 0; i < 3; i++) {
-        int sx = cx - 30 + i * 30;
-        int sy = cy + r / 2 + (i % 2) * 10;
-        _wFlake(sx, sy, 10, C_SNOW);
-      }
+      _wSnow(t);
+      _wCloud(cx + drift, cy - 14, 130, 50, C_CLOUD);
       break;
 
-    case WEATHER_STORM:
-      _wCloud(cx, cy - r / 4, r * 2, r * 3 / 4, C_STORM);
-      _wLightning(cx, cy + r / 5, r / 2, r * 3 / 4);
+    case WEATHER_STORM: {
+      _wRain(t, 18, 15, 1.6f, C_RAIN);
+      float p = fmodf(t, 4.0f);                       // a double flash every 4 s
+      bool flash = p < 0.12f || (p > 0.22f && p < 0.5f);
+      if (flash) _wLightning(cx + 6, cy + 42, 36, 66);
+      _wCloud(cx + drift, cy - 14, 130, 50, flash ? C_CLOUD : C_DIM2);
       break;
+    }
 
-    default: {
-      // Question mark outline
+    default:
       _gfx->setTextColor(C_DIM2);
       _gfx->setTextSize(5);
       _gfx->setCursor(cx - 15, cy - 20);
       _gfx->print("?");
       break;
-    }
   }
 }
 
@@ -759,14 +871,15 @@ inline void renderWeather(const Weather &w, bool feedOk, int flightCount) {
   _gfx->print(statusLine);
 
   // Moon phase in top-right when it's night (mirrors radar position on flight screen)
-  if (w.is_night) _drawMoon(280, 34, 20, w.moon_phase);
+  // By day the empty radar keeps sweeping instead.
+  if (w.is_night) _drawMoon(RADAR_CX, RADAR_CY, 20, w.moon_phase);
+  else            _drawRadar(nullptr, 0, 0);
 
   _gfx->drawLine(0, HEADER_H - 1, SCREEN_W, HEADER_H - 1, C_BORDER);
 
-  // ── "No flights" label ─────────────────────────────────────────────────
   _gfx->setTextColor(C_DIM2);
   _gfx->setTextSize(1);
-  _gfx->setCursor(74, 68);
+  _gfx->setCursor(115, 68);
   _gfx->print("CURRENT WEATHER");
 
   if (!w.valid) {
@@ -779,7 +892,7 @@ inline void renderWeather(const Weather &w, bool feedOk, int flightCount) {
   }
 
   // ── Weather icon ────────────────────────────────────────────────────────
-  _drawWeatherIcon(160, 175, 65, w.icon);
+  _drawWeatherScene(w, _animT());
 
   // ── Temperature ─────────────────────────────────────────────────────────
   char tempBuf[8];
@@ -839,6 +952,13 @@ inline void renderWeather(const Weather &w, bool feedOk, int flightCount) {
   _gfx->flush();
 }
 
+inline void animateWeather(const Weather &w) {
+  if (!w.valid) return;
+  _drawWeatherScene(w, _animT());
+  if (!w.is_night) _drawRadar(nullptr, 0, 0);
+  _gfx->flush();
+}
+
 // ═══════════════════════════════════════════════════════════════════════════
 // ── Music screen ───────────────────────────────────────────────────────────
 // ═══════════════════════════════════════════════════════════════════════════
@@ -876,6 +996,43 @@ static void _musicDrawProgress(const SpotifyTrack &t) {
   snprintf(tT, sizeof(tT), "%u:%02u", (unsigned)(t.duration_ms/60000), (unsigned)((t.duration_ms/1000)%60));
   _gfx->setCursor(MUSIC_BAR_X, 409); _gfx->print(tL);
   _gfx->setCursor(MUSIC_BAR_X + MUSIC_BAR_W - (int)strlen(tT)*6, 409); _gfx->print(tT);
+}
+
+// Long titles scroll; short ones are centred.
+static bool _musicDrawTitle(const SpotifyTrack &t) {
+  char title[sizeof(t.title)];
+  deAccent(title, t.title, sizeof(title));
+  int w = strlen(title) * 12;
+  bool scrolls = w > SCREEN_W - 8;
+
+  _gfx->fillRect(0, 346, SCREEN_W, 16, C_BG);
+  _gfx->setTextColor(C_TEXT); _gfx->setTextSize(2);
+  _gfx->setTextWrap(false);
+  if (!scrolls) {
+    _gfx->setCursor((SCREEN_W - w) / 2, 346);
+    _gfx->print(title);
+  } else {
+    int period = w + 60;                              // 60 px gap between repeats
+    int offset = (int)(millis() / 25 % period);       // 40 px/s
+    for (int x = 8 - offset; x < SCREEN_W; x += period) {
+      _gfx->setCursor(x, 346);
+      _gfx->print(title);
+    }
+  }
+  _gfx->setTextWrap(true);
+  return scrolls;
+}
+
+// Five bouncing bars in the header; flat while paused.
+static void _musicDrawBars(bool playing) {
+  const int x0 = 268, base = 48, maxH = 30;
+  float t = _animT();
+  _gfx->fillRect(x0, base - maxH, 44, maxH + 1, C_BG);
+  for (int i = 0; i < 5; i++) {
+    float v = playing ? 0.5f + 0.3f * sinf(t * (5.1f + i * 1.3f) + i * 2) + 0.2f * sinf(t * (9.7f - i) + i) : 0.0f;
+    int h = 3 + (int)(v * (maxH - 3));
+    _gfx->fillRect(x0 + i * 9, base - h, 6, h, playing ? C_ACCENT : C_DIM2);
+  }
 }
 
 static void _musicDrawButtons(bool playing) {
@@ -918,17 +1075,9 @@ inline void renderMusic(const SpotifyTrack &t) {
 
   // ── Album art (full width, 280px tall) ─────────────────────────────────
   _gfx->fillRect(0, MUSIC_ART_Y, SCREEN_W, MUSIC_ART_H, 0x0841);
-  if (t.art_url[0]) {
-    if (!_imageCached(t.art_url)) _gfx->flush();
-    _drawImageFromUrl(t.art_url, 0, MUSIC_ART_Y, SCREEN_W, MUSIC_ART_H);
-  }
+  _drawImage(t.art_url, 0, MUSIC_ART_Y, SCREEN_W, MUSIC_ART_H);
 
-  // ── Song title (SIZE 2, centred) ────────────────────────────────────────
-  _gfx->setTextColor(C_TEXT); _gfx->setTextSize(2);
-  char title[27]; deAccent(title, t.title, sizeof(title));
-  int titleW = strlen(title) * 12;
-  _gfx->setCursor(max(0, (SCREEN_W - titleW) / 2), 346);
-  _gfx->print(title);
+  _musicDrawTitle(t);
 
   // ── Artist (SIZE 1, centred) ────────────────────────────────────────────
   _gfx->setTextColor(C_DIM2); _gfx->setTextSize(1);
@@ -945,18 +1094,17 @@ inline void renderMusic(const SpotifyTrack &t) {
   _gfx->print(album);
 
   // ── Progress bar + times ────────────────────────────────────────────────
+  _musicDrawBars(t.is_playing);
   _musicDrawProgress(t);
   _musicDrawButtons(t.is_playing);
 
   _gfx->flush();
 }
 
-// Lightweight 1-second update — only redraws progress bar, times, and
-// the NOW PLAYING / PAUSED status. No art re-download.
-inline void renderMusicProgress(const SpotifyTrack &t) {
-  _gfx->fillRect(8, 24, 120, 8, C_BG);
-  _gfx->setTextColor(t.is_playing ? C_ACCENT : C_DIM2); _gfx->setTextSize(1);
-  _gfx->setCursor(8, 24); _gfx->print(t.is_playing ? "NOW PLAYING" : "PAUSED");
+// One animation frame: bars, scrolling title and progress. t.progress_ms must be current.
+inline void animateMusic(const SpotifyTrack &t) {
+  _musicDrawBars(t.is_playing);
+  _musicDrawTitle(t);
   _musicDrawProgress(t);
   _gfx->flush();
 }

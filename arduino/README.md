@@ -95,7 +95,7 @@ A new firmware has to run for 30 seconds before it is accepted. If it crashes or
 | Tap | left / right button | Previous / next track |
 | Tap | header | Back to automatic |
 
-Choices return to automatic after a minute. Playback control needs Spotify Premium.
+Choices return to automatic after a minute; after pausing, the music screen closes after 8 seconds. Playback control needs Spotify Premium.
 
 ## Project structure
 
@@ -105,6 +105,7 @@ arduino/
     ├── flight_radar_display.ino   # main sketch
     ├── config.h                   # WiFi, API, pin definitions
     ├── display.h                  # GFX init + rendering
+    ├── net.h                     # background task for all network requests
     ├── touch.h                    # touch polling + gestures
     ├── ota.h                      # wireless updates + rollback
     ├── wifi_client.h              # WiFi connect helper

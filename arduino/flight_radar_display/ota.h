@@ -4,6 +4,7 @@
 #include <esp_ota_ops.h>
 #include "config.h"
 #include "display.h"
+#include "net.h"
 
 // Wireless updates, pushed with arduino/flash.sh. Only enabled when config.h sets OTA_PASSWORD.
 // The firmware contains WiFi and Spotify credentials, so it must never be served by the
@@ -27,7 +28,7 @@ inline void otaInit() {
   }
   ArduinoOTA.setHostname(OTA_HOSTNAME);
   ArduinoOTA.setPassword(OTA_PASSWORD);
-  ArduinoOTA.onStart([]() { showUpdateProgress(0); });
+  ArduinoOTA.onStart([]() { netPaused = true; showUpdateProgress(0); });
   ArduinoOTA.onProgress([](unsigned int done, unsigned int total) {
     static int last = -1;
     int pct = total ? (int)((uint64_t)done * 100 / total) : 0;
@@ -35,6 +36,7 @@ inline void otaInit() {
   });
   ArduinoOTA.onError([](ota_error_t e) {
     Serial.printf("[ota] error %u\n", e);
+    netPaused = false;
     displayInvalidated = true;   // the old firmware keeps running, so redraw its screen
   });
   ArduinoOTA.begin();

@@ -19,6 +19,7 @@
 #include "flight_fetcher.h"
 #include "weather_fetcher.h"
 #include "spotify_fetcher.h"
+#include "net.h"
 #include "touch.h"
 #include "ota.h"
 
@@ -27,46 +28,35 @@
 #endif
 
 // ── State ─────────────────────────────────────────────────────────────────────
-static const unsigned long WEATHER_TTL_MS     = 600000UL;  // 10 min
-static const unsigned long WEATHER_RETRY_MS   =  15000UL;
-static const unsigned long SPOTIFY_POLL_MS    =   5000UL;
-static const unsigned long PROGRESS_RENDER_MS =   1000UL;
-static const unsigned long FEED_GRACE_MS      =  60000UL;  // keep the last flights this long on errors
-static const unsigned long SPOTIFY_GRACE_MS   =  60000UL;  // same for the music screen
-static const unsigned long WIFI_REBOOT_MS     = 180000UL;  // 3 min offline -> reboot
-static const unsigned long TOUCH_HOLD_MS      =  60000UL;  // a choice made by touch lasts this long
+static const unsigned long WIFI_REBOOT_MS = 180000UL;  // 3 min offline -> reboot
+static const unsigned long TOUCH_HOLD_MS  =  60000UL;  // a choice made by touch lasts this long
+static const unsigned long PAUSE_HOLD_MS  =   8000UL;  // music screen stays this long after pausing on it
+static const unsigned long FRAME_MS       =     50UL;  // 20 frames per second
 
 enum DisplayMode { MODE_FLIGHTS, MODE_WEATHER, MODE_MUSIC, MODE_COUNT };
 
-static Flight       flights[MAX_FLIGHTS];
-static int          flightCount = 0;
-static bool         feedOk      = false;
-static Weather      weather     = {};
-static SpotifyTrack track       = {};
+// loop()'s own copy of what the network task published
+static NetState     state = {};
+static uint32_t     seenImage = 0;
 
 static DisplayMode  shownMode   = MODE_COUNT;   // nothing drawn yet
-static bool         dirty       = true;         // redraw even if the mode is unchanged
+static bool         dirty       = true;         // redraw everything even if the mode is unchanged
+static unsigned long lastFrame  = 0, lastWifiOk = 0;
+static unsigned long frames     = 0, statsAt    = 0;   // for the log
 
-static unsigned long lastFlightFetch, lastFlightOk, lastWeatherTry, lastWeatherOk;
-static unsigned long lastSpotifyFetch, lastSpotifyOk, lastProgress, lastWifiOk;
-
-// Something chosen by touch that falls back to automatic after TOUCH_HOLD_MS.
+// Something chosen by touch that falls back to automatic after a while.
 struct Hold {
-  bool          on = false;
-  unsigned long since = 0;
+  unsigned long duration;
+  bool          on;
+  unsigned long since;
   void start()  { on = true; since = millis(); }
-  bool active() { if (on && millis() - since >= TOUCH_HOLD_MS) on = false; return on; }
+  bool active() { if (on && millis() - since >= duration) on = false; return on; }
 };
-static Hold         modeHold;                   // screen picked by swiping
+static Hold         modeHold   = {TOUCH_HOLD_MS, false, 0};   // screen picked by swiping
 static DisplayMode  heldMode;
-static Hold         flightHold;                 // flight picked by tapping its card
+static Hold         flightHold = {TOUCH_HOLD_MS, false, 0};   // flight picked by tapping its card
 static char         heldIcao[8] = {};
-static Hold         pauseHold;                  // stay on the music screen after pausing there
-
-// 0 means "never", so the first call is always due.
-static bool due(unsigned long last, unsigned long every) {
-  return last == 0 || millis() - last >= every;
-}
+static Hold         pauseHold  = {PAUSE_HOLD_MS, false, 0};   // time to press play again
 
 // ── Setup ─────────────────────────────────────────────────────────────────────
 void setup() {
@@ -82,7 +72,6 @@ void setup() {
 
   wifiConnect(WIFI_SSID, WIFI_PASSWORD);
   lastWifiOk = millis();
-  otaInit();
   char ip[40];
   snprintf(ip, sizeof(ip), "WiFi OK | %s", WiFi.localIP().toString().c_str());
   showStatus(ip);
@@ -91,45 +80,82 @@ void setup() {
   struct tm ti;
   for (int i = 0; i < 20 && !getLocalTime(&ti, 0); i++) delay(500);
 
-  spotifyRefreshToken();
+  netInit();
+  otaInit();
+  statsAt = millis();
+
+  // Stay on the splash screen until there is something to show.
+  for (t0 = millis(); millis() - t0 < 10000 && !_net.flightsVer; ) { otaLoop(); delay(20); }
 }
 
 // ── Mode selection ────────────────────────────────────────────────────────────
 // Touch choice first, then: music if playing, flights if any, else weather.
 static DisplayMode wantedMode() {
   if (modeHold.active()) return heldMode;
-  if (track.valid && (track.is_playing || pauseHold.active())) return MODE_MUSIC;
-  return flightCount > 0 ? MODE_FLIGHTS : MODE_WEATHER;
+  if (state.track.valid && (state.track.is_playing || pauseHold.active())) return MODE_MUSIC;
+  return state.flightCount > 0 ? MODE_FLIGHTS : MODE_WEATHER;
 }
 
 // Puts the tapped flight in the big card; the others keep their order (closest first).
 static void applyHeldFlight() {
   if (!flightHold.active()) return;
-  for (int i = 1; i < flightCount; i++) {
-    if (strcmp(flights[i].icao24, heldIcao) != 0) continue;
-    Flight picked = flights[i];
-    for (int j = i; j > 0; j--) flights[j] = flights[j - 1];
-    flights[0] = picked;
+  for (int i = 1; i < state.flightCount; i++) {
+    if (strcmp(state.flights[i].icao24, heldIcao) != 0) continue;
+    Flight picked = state.flights[i];
+    for (int j = i; j > 0; j--) state.flights[j] = state.flights[j - 1];
+    state.flights[0] = picked;
     return;
+  }
+}
+
+// ── New data from the network task ────────────────────────────────────────────
+static void syncNet() {
+  NetGuard g;
+  if (_net.flightsVer != state.flightsVer) {
+    state.flightsVer  = _net.flightsVer;
+    state.flightCount = _net.flightCount;
+    state.feedOk      = _net.feedOk;
+    state.flightsAt   = _net.flightsAt;
+    memcpy(state.flights, _net.flights, sizeof(state.flights));
+    applyHeldFlight();
+    if (shownMode != MODE_MUSIC) dirty = true;
+  }
+  if (_net.weatherVer != state.weatherVer) {
+    state.weatherVer = _net.weatherVer;
+    state.weather    = _net.weather;
+    if (shownMode == MODE_WEATHER) dirty = true;
+  }
+  if (_net.trackVer != state.trackVer && !netCommandPending()) {
+    const SpotifyTrack &a = state.track, &b = _net.track;
+    bool changed = a.valid != b.valid || a.is_playing != b.is_playing || strcmp(a.title, b.title) ||
+                   strcmp(a.artist, b.artist) || strcmp(a.art_url, b.art_url);
+    if (shownMode == MODE_MUSIC && changed) dirty = true;
+    state.trackVer = _net.trackVer;
+    state.track    = _net.track;
+    state.trackAt  = _net.trackAt;
+  }
+  if (imageVersion != seenImage) {
+    seenImage = imageVersion;
+    if (shownMode != MODE_WEATHER) dirty = true;
   }
 }
 
 // ── Touch ─────────────────────────────────────────────────────────────────────
 static void handleMusicTap(int x, int y) {
+  SpotifyTrack &track = state.track;
   if (!track.valid) return;
-  bool onButtons = y >= MUSIC_BTN_TOP;
-  if (onButtons && (x < SCREEN_W / 3 || x >= SCREEN_W * 2 / 3)) {
-    bool ok = x < SCREEN_W / 3 ? spotifyPrev() : spotifyNext();
-    // Give Spotify a moment to switch, then poll instead of waiting the full interval.
-    if (ok) lastSpotifyFetch = millis() - SPOTIFY_POLL_MS + 700;
+  if (y >= MUSIC_BTN_TOP && (x < SCREEN_W / 3 || x >= SCREEN_W * 2 / 3)) {
+    netSend(x < SCREEN_W / 3 ? NET_PREV : NET_NEXT);
     return;
   }
-  bool ok = track.is_playing ? spotifyPause() : spotifyPlay();
-  if (!ok) return;
+  // Show the result right away; if Spotify refuses, the next poll puts it back.
+  settleProgress(track, state.trackAt);
   track.is_playing = !track.is_playing;
-  if (!track.is_playing) pauseHold.start();
-  lastSpotifyFetch = millis();   // an immediate poll could still report the old state
-  lastProgress     = millis();
+  netSend(track.is_playing ? NET_PLAY : NET_PAUSE);
+  if (!track.is_playing) {
+    pauseHold.start();
+    modeHold.on = false;   // leave the music screen soon even if it was opened by swiping
+  }
   dirty = true;
 }
 
@@ -142,7 +168,7 @@ static void handleGesture(const Gesture &g) {
   }
   if (g.y < HEADER_H) {          // header: back to automatic
     modeHold.on = flightHold.on = pauseHold.on = false;
-    lastFlightFetch = 0;         // refetch restores closest-first order
+    netSend(NET_REFRESH_FLIGHTS);   // restores closest-first order
     return;
   }
   if (modeHold.on) modeHold.start();   // still being used, so keep the chosen screen
@@ -151,55 +177,29 @@ static void handleGesture(const Gesture &g) {
     handleMusicTap(g.x, g.y);
   } else if (shownMode == MODE_FLIGHTS) {
     int i = g.y >= COMPACT2_Y ? 2 : g.y >= COMPACT1_Y ? 1 : 0;
-    if (i == 0 || i >= flightCount) return;
-    strlcpy(heldIcao, flights[i].icao24, sizeof(heldIcao));
+    if (i == 0 || i >= state.flightCount) return;
+    strlcpy(heldIcao, state.flights[i].icao24, sizeof(heldIcao));
     flightHold.start();
     applyHeldFlight();
     dirty = true;
   }
 }
 
-// ── Polling ───────────────────────────────────────────────────────────────────
-static void pollSpotify() {
-  char oldTitle[sizeof(track.title)], oldArtist[sizeof(track.artist)];
-  strcpy(oldTitle, track.title);
-  strcpy(oldArtist, track.artist);
-  bool wasPlaying = track.is_playing, wasValid = track.valid;
-
-  if (fetchNowPlaying(track)) lastSpotifyOk = millis();
-  else if (millis() - lastSpotifyOk >= SPOTIFY_GRACE_MS) track.valid = false;
-
-  lastSpotifyFetch = lastProgress = millis();
-  if (shownMode == MODE_MUSIC &&
-      (strcmp(oldTitle, track.title) || strcmp(oldArtist, track.artist) ||
-       wasPlaying != track.is_playing || wasValid != track.valid)) dirty = true;
-}
-
-static void pollFlights() {
-  static Flight fresh[MAX_FLIGHTS];
-  int count = fetchFlights(fresh, MAX_FLIGHTS);
-  lastFlightFetch = millis();
-
-  if (count >= 0) {
-    lastFlightOk = millis();
-    feedOk = true;
-    flightCount = count;
-    memcpy(flights, fresh, sizeof(flights));
-    applyHeldFlight();
-  } else if (feedOk && millis() - lastFlightOk < FEED_GRACE_MS) {
-    return;                      // brief hiccup: leave the screen as it is
+// ── Drawing ───────────────────────────────────────────────────────────────────
+static void draw(DisplayMode mode, bool full) {
+  if (mode == MODE_MUSIC) {
+    SpotifyTrack now = state.track;
+    unsigned long at = state.trackAt;
+    settleProgress(now, at);
+    if (full) renderMusic(now);
+    else if (now.valid) animateMusic(now);
+  } else if (mode == MODE_FLIGHTS) {
+    if (full) renderFlights(state.flights, state.flightCount, state.feedOk, state.flightsAt);
+    else      animateFlights(state.flights, state.flightCount, state.flightsAt);
   } else {
-    feedOk = false;
-    flightCount = 0;
+    if (full) renderWeather(state.weather, state.feedOk, state.flightCount);
+    else      animateWeather(state.weather);
   }
-  if (shownMode != MODE_MUSIC) dirty = true;
-}
-
-static void pollWeather() {
-  lastWeatherTry = millis();
-  if (!fetchWeather(weather)) return;
-  lastWeatherOk = millis();
-  dirty = true;
 }
 
 // ── Loop ──────────────────────────────────────────────────────────────────────
@@ -211,32 +211,34 @@ void loop() {
   if (WiFi.status() == WL_CONNECTED) lastWifiOk = millis();
   else if (millis() - lastWifiOk >= WIFI_REBOOT_MS) ESP.restart();
 
-  // Respond to touch before starting anything that may block.
   Gesture g;
-  bool touched = touchNext(g);
-  if (touched) handleGesture(g);
-
-  if (!touched) {
-    if (due(lastSpotifyFetch, SPOTIFY_POLL_MS)) pollSpotify();
-    if (wantedMode() != MODE_MUSIC && due(lastFlightFetch, FETCH_INTERVAL_MS)) pollFlights();
-    if (wantedMode() == MODE_WEATHER && due(lastWeatherOk, WEATHER_TTL_MS) &&
-        due(lastWeatherTry, WEATHER_RETRY_MS)) pollWeather();
-  }
+  while (touchNext(g)) handleGesture(g);
+  syncNet();
 
   DisplayMode mode = wantedMode();
-  if (mode != shownMode || dirty) {
+  netWantFlights = mode != MODE_MUSIC;
+  netWantWeather = mode == MODE_WEATHER;
+
+  if (mode != shownMode) {
+    backlightFade(false);
     shownMode = mode;
     dirty = false;
-    switch (mode) {
-      case MODE_MUSIC:   renderMusic(track);                      break;
-      case MODE_FLIGHTS: renderFlights(flights, flightCount, feedOk); break;
-      default:           renderWeather(weather, feedOk, flightCount); break;
-    }
-  } else if (mode == MODE_MUSIC && track.valid && track.is_playing &&
-             millis() - lastProgress >= PROGRESS_RENDER_MS) {
-    track.progress_ms = min(track.progress_ms + (uint32_t)(millis() - lastProgress), track.duration_ms);
-    lastProgress = millis();
-    renderMusicProgress(track);
+    lastFrame = millis();
+    draw(mode, true);
+    backlightFade(true);
+  } else if (dirty || millis() - lastFrame >= FRAME_MS) {
+    bool full = dirty;
+    dirty = false;
+    lastFrame = millis();
+    draw(mode, full);
+    frames++;
   }
-  delay(5);
+
+  if (millis() - statsAt >= 60000UL) {
+    Serial.printf("[stat] %.1f fps | heap %u (lowest %u) | psram %u\n", frames * 1000.0f / (millis() - statsAt),
+                  ESP.getFreeHeap(), ESP.getMinFreeHeap(), ESP.getFreePsram());
+    frames = 0;
+    statsAt = millis();
+  }
+  delay(2);
 }

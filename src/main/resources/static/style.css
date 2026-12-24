@@ -80,7 +80,18 @@ html, body {
   color: var(--text2);
 }
 
-.radar { border-radius: 50%; flex-shrink: 0; display: block; }
+.radar { border-radius: 50%; display: block; }
+
+.radar-wrap { position: relative; flex-shrink: 0; }
+
+.radar-sweep {
+  position: absolute;
+  inset: 6px;               /* matches the radius drawn in app.js */
+  border-radius: 50%;
+  background: conic-gradient(from 0deg, transparent 0deg, transparent 270deg, rgba(240,160,32,0.4) 360deg);
+  animation: spin 4s linear infinite;
+  pointer-events: none;
+}
 
 /* ── Flights ─────────────────────────────────────── */
 .flights {
@@ -412,7 +423,48 @@ html, body {
   text-align: center;
 }
 
-.weather-icon { font-size: clamp(56px, 12vw, 104px); line-height: 1.1; }
+/* Animated weather picture */
+.scene { position: relative; width: 220px; height: 150px; overflow: hidden; }
+.scene > * { position: absolute; }
+
+.sun {
+  width: 130px; height: 130px; left: 45px; top: 10px;
+  fill: var(--accent); stroke: var(--accent); stroke-width: 5; stroke-linecap: round;
+  animation: spin 28s linear infinite;
+}
+.moon { left: 0; right: 0; text-align: center; top: 24px; font-size: 88px; line-height: 1.15; }
+.cloud { width: 130px; left: 45px; top: 14px; fill: #ccc; animation: drift 9s ease-in-out infinite alternate; }
+
+.scene--partly .sun   { width: 96px; height: 96px; left: 92px; top: 4px; }
+.scene--partly .moon  { font-size: 62px; left: 70px; top: 6px; }
+.scene--partly .cloud { left: 32px; top: 56px; }
+.scene--cloudy .cloud { left: 24px; top: 52px; }
+.scene--cloudy .cloud:first-child { width: 104px; left: 92px; top: 20px; fill: #777; animation-direction: alternate-reverse; }
+.scene--storm .cloud  { animation: drift 9s ease-in-out infinite alternate, cloud-flash 4s linear infinite; }
+
+.stars, .fall { left: 0; right: 0; top: 0; bottom: 0; }
+.fall { left: 60px; right: 58px; top: 66px; overflow: hidden; }
+.fall i, .stars i { position: absolute; animation: fall 1s linear infinite; }
+.fall i { top: 0 !important; }
+.drop  { width: 2px; height: 13px; border-radius: 2px; background: #4a90b0; }
+.flake { width: 6px; height: 6px; border-radius: 50%; background: var(--text); }
+.stars .star { width: 2px; height: 2px; border-radius: 50%; background: var(--text); animation-name: twinkle; }
+
+.bolt { width: 30px; left: 96px; top: 74px; fill: var(--accent); animation: bolt 4s linear infinite; }
+
+.mist { height: 9px; border-radius: 5px; background: #777; left: 34px; width: 150px; animation: drift 5s ease-in-out infinite alternate; }
+.mist:nth-child(1) { top: 28px; left: 52px; width: 116px; }
+.mist:nth-child(2) { top: 48px; animation-direction: alternate-reverse; }
+.mist:nth-child(3) { top: 68px; animation-duration: 7s; }
+.mist:nth-child(4) { top: 88px; animation-direction: alternate-reverse; animation-duration: 6s; }
+.mist:nth-child(5) { top: 108px; left: 60px; width: 100px; }
+
+@keyframes spin    { to { transform: rotate(360deg); } }
+@keyframes drift   { from { transform: translateX(-9px); } to { transform: translateX(9px); } }
+@keyframes fall    { from { transform: translate(8px, -16px); } to { transform: translate(-14px, 86px); } }
+@keyframes twinkle { 0%, 100% { opacity: 0.15; } 50% { opacity: 1; } }
+@keyframes bolt    { 0%, 3%, 6%, 12.5%, 100% { opacity: 0; } 0.5%, 2.5%, 6.5%, 12% { opacity: 1; } }
+@keyframes cloud-flash { 0%, 3%, 6%, 12.5%, 100% { fill: #5a5a5a; } 0.5%, 2.5%, 6.5%, 12% { fill: #ccc; } }
 
 .weather-temp {
   font-size: clamp(52px, 12vw, 104px);
@@ -425,7 +477,8 @@ html, body {
 .weather-meta { font-size: clamp(13px, 1.5vw, 16px); color: var(--text3); }
 
 @media (prefers-reduced-motion: reduce) {
-  .card-slot--opened .card { animation: none; }
+  .card-slot--opened .card, .scene *, .radar-sweep { animation: none !important; }
+  .radar-sweep { display: none; }
 }
 
 /* ── Empty ──────────────────────────────────────── */

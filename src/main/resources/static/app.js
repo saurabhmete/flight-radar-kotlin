@@ -5,6 +5,8 @@ const statusEl    = document.getElementById('status');
 const flightsEl   = document.getElementById('flights');
 
 let lastFlights    = [];
+let flightsAt      = 0;    // when lastFlights arrived (ms)
+let lastIdleHtml   = '';
 let currentRdrSize = 0;
 let radarMaxKm     = 20;   // sent by the backend
 let expandedId     = null; // icao24 of the card the user opened (mobile/tablet); null = closest
@@ -115,13 +117,18 @@ function drawRadar(flights) {
   ctx.fillStyle = '#f0a020'; ctx.fill();
 
   // Flights
+  // Between updates, planes keep moving along their track.
+  const age = Math.min((Date.now() - flightsAt) / 1000, 60);
   flights.forEach((f, i) => {
-    const b   = f.bearing_deg;
-    const fr  = Math.min((f.distance_km / radarMaxKm) * r, r - 9);
-    const rad = b * Math.PI / 180;
-    const fx  = cx + fr * Math.sin(rad);
-    const fy  = cy - fr * Math.cos(rad);
-    drawPlane(ctx, fx, fy, f.true_track ?? b, s * 0.055, i === 0);
+    const b     = f.bearing_deg * Math.PI / 180;
+    const track = (f.true_track ?? 0) * Math.PI / 180;
+    const moved = f.true_track == null ? 0 : (f.velocity || 0) * age / 1000;
+    const east  = f.distance_km * Math.sin(b) + moved * Math.sin(track);
+    const north = f.distance_km * Math.cos(b) + moved * Math.cos(track);
+    const dist  = Math.hypot(east, north) || 1e-6;
+    const fr    = Math.min((dist / radarMaxKm) * r, r - 9);
+    drawPlane(ctx, cx + fr * east / dist, cy - fr * north / dist,
+              f.true_track ?? f.bearing_deg, s * 0.055, i === 0);
   });
 }
 
@@ -233,19 +240,51 @@ function compactCard(f) {
   </div>`;
 }
 
-const WEATHER_ICONS = [
-  [[0, 1], '☀️', '🌙'], [[2], '⛅', '☁️'], [[3], '☁️', '☁️'], [[45, 48], '🌫️', '🌫️'],
-  [[51, 53, 55, 56, 57, 61, 63, 65, 66, 67, 80, 81, 82], '🌧️', '🌧️'],
-  [[71, 73, 75, 77, 85, 86], '🌨️', '🌨️'], [[95, 96, 99], '⛈️', '⛈️'],
-];
 const MOONS = ['🌑','🌒','🌓','🌔','🌕','🌖','🌗','🌘'];
 
-function weatherIcon(w) {
-  const hit = WEATHER_ICONS.find(([codes]) => codes.includes(w.code));
-  if (!hit) return '';
-  // On a clear night show the actual moon phase.
-  if (!w.is_day && hit[2] === '🌙') return MOONS[Math.round(w.moon_phase * 8) % 8];
-  return w.is_day ? hit[1] : hit[2];
+function weatherKind(code) {
+  if (code <= 1) return 'clear';
+  if (code === 2) return 'partly';
+  if (code === 3) return 'cloudy';
+  if (code === 45 || code === 48) return 'fog';
+  if (code >= 51 && code <= 57) return 'drizzle';
+  if ((code >= 61 && code <= 67) || (code >= 80 && code <= 82)) return 'rain';
+  if ((code >= 71 && code <= 77) || code === 85 || code === 86) return 'snow';
+  if (code >= 95) return 'storm';
+  return 'cloudy';
+}
+
+// n particles spread evenly sideways, with fixed pseudo-random height, speed and phase (the same on every render).
+function particles(cls, n, minS, maxS) {
+  const rnd = (i, k) => { const v = Math.sin(i * 127.1 + k * 311.7) * 43758.5453; return v - Math.floor(v); };
+  return Array.from({ length: n }, (_, i) => {
+    const dur = (minS + rnd(i, 2) * (maxS - minS)).toFixed(2);
+    return `<i class="${cls}" style="left:${(((i + 0.5) * 0.618) % 1 * 100).toFixed(1)}%;top:${(rnd(i, 4) * 90).toFixed(1)}%;` +
+           `animation-duration:${dur}s;animation-delay:-${(rnd(i, 3) * dur).toFixed(2)}s"></i>`;
+  }).join('');
+}
+
+const CLOUD = '<svg class="cloud" viewBox="0 0 120 70"><path d="M30 66a22 22 0 0 1-3-43.8A32 32 0 0 1 87 25a21 21 0 0 1 4 41z"/></svg>';
+const SUN = '<svg class="sun" viewBox="-50 -50 100 100"><circle r="21"/>' +
+  Array.from({ length: 8 }, (_, i) => `<path d="M0-29V-43" transform="rotate(${i * 45})"/>`).join('') + '</svg>';
+
+// Animated picture; all motion is CSS, see style.css.
+function weatherScene(w) {
+  const kind  = weatherKind(w.code);
+  const sky   = w.is_day ? SUN : `<span class="moon">${MOONS[Math.round(w.moon_phase * 8) % 8]}</span>`;
+  const stars = w.is_day ? '' : `<div class="stars">${particles('star', 18, 2, 5)}</div>`;
+  const inner = {
+    clear:   stars + sky,
+    partly:  stars + sky + CLOUD,
+    cloudy:  CLOUD + CLOUD,
+    fog:     '<b class="mist"></b>'.repeat(5),
+    drizzle: `<div class="fall">${particles('drop', 9, 1.1, 1.7)}</div>${CLOUD}`,
+    rain:    `<div class="fall">${particles('drop', 20, 0.6, 1)}</div>${CLOUD}`,
+    snow:    `<div class="fall">${particles('flake', 14, 3, 6)}</div>${CLOUD}`,
+    storm:   `<div class="fall">${particles('drop', 18, 0.5, 0.9)}</div>` +
+             `<svg class="bolt" viewBox="0 0 30 50"><path d="M17 0 2 28h11L9 50l18-31H15z"/></svg>${CLOUD}`,
+  }[kind];
+  return `<div class="scene scene--${kind}" aria-hidden="true">${inner}</div>`;
 }
 
 // How likely you'd actually see a plane right now.
@@ -258,7 +297,7 @@ function skyHint(w) {
 function weatherHtml(w) {
   const sun = w.sunrise && w.sunset ? `Sun ${w.sunrise} – ${w.sunset}` : '';
   return `<section class="weather">
-    <div class="weather-icon" aria-hidden="true">${weatherIcon(w)}</div>
+    ${weatherScene(w)}
     <div class="weather-temp">${Math.round(w.temperature_c)}°</div>
     <div class="weather-cond">${esc(w.condition)}</div>
     <div class="weather-meta">Feels like ${Math.round(w.feels_like_c)}° · Wind ${Math.round(w.wind_kmh)} km/h · Humidity ${w.humidity}%</div>
@@ -268,7 +307,11 @@ function weatherHtml(w) {
 
 function renderEmpty(status) {
   const msg = status === 'unavailable' ? 'Live flight data unavailable, retrying' : 'No flights overhead';
-  flightsEl.innerHTML = `<div class="idle"><div class="empty">${msg}</div>${weather ? weatherHtml(weather) : ''}</div>`;
+  const html = `<div class="idle"><div class="empty">${msg}</div>${weather ? weatherHtml(weather) : ''}</div>`;
+  // Leave the page alone when nothing changed, so that the animation doesn't restart.
+  if (html === lastIdleHtml && flightsEl.querySelector('.idle')) return;
+  lastIdleHtml = html;
+  flightsEl.innerHTML = html;
 }
 
 function renderFlights(flights, status) {
@@ -335,6 +378,7 @@ async function load() {
     if (!res.ok) throw new Error(`HTTP ${res.status}`);
     const data = await res.json();
     lastFlights = data.flights || [];
+    flightsAt   = Date.now();
     lastStatus  = data.status || 'ok';
     radarMaxKm  = data.radar_range_km || radarMaxKm;
 
@@ -373,6 +417,7 @@ window.addEventListener('resize', () => {
 initRadar();
 drawRadar([]);
 load();
+setInterval(() => { if (!document.hidden && lastFlights.length) drawRadar(lastFlights); }, 1000);
 // Don't poll from background tabs; catch up as soon as the page is visible again.
 setInterval(() => { if (!document.hidden) load(); }, POLL_MS);
 document.addEventListener('visibilitychange', () => { if (!document.hidden) load(); });
