@@ -224,7 +224,7 @@ class FlightEnrichmentService(
         }.getOrDefault(false)
 
         if (!hasBudget) {
-            log.info("AeroAPI skipped {} — daily budget exhausted", cleanCallsign)
+            log.info("AeroAPI skipped {} — daily limit reached or count unavailable", cleanCallsign)
             return flight
         }
 

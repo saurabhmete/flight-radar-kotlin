@@ -1,27 +1,25 @@
 package org.ssm.flightradar.datasource
 
 import com.mongodb.client.model.ReplaceOptions
-import com.mongodb.client.model.UpdateOptions
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
-import kotlinx.coroutines.runBlocking
-import kotlinx.coroutines.withTimeout
 import org.litote.kmongo.*
 import org.litote.kmongo.coroutine.*
 import org.litote.kmongo.reactivestreams.KMongo
-import org.slf4j.LoggerFactory
 import org.ssm.flightradar.config.AppConfig
 import org.ssm.flightradar.domain.AircraftImageType
+import org.ssm.flightradar.persistence.CounterStore
+import org.ssm.flightradar.persistence.DailyBudget
 import org.ssm.flightradar.persistence.DailyCounterDocument
 import org.ssm.flightradar.persistence.FlightCacheDocument
 import org.ssm.flightradar.persistence.FlightCacheRepository
 import org.ssm.flightradar.persistence.FlightIndex
 import org.ssm.flightradar.persistence.FlightStore
+import java.time.LocalDate
+import java.time.ZoneOffset
 
 class MongoProvider(config: AppConfig) : FlightCacheRepository {
-
-    private val log = LoggerFactory.getLogger(MongoProvider::class.java)
 
     private val client = KMongo.createClient(config.mongoUri).coroutine
     private val database = client.getDatabase(config.mongoDb)
@@ -29,22 +27,21 @@ class MongoProvider(config: AppConfig) : FlightCacheRepository {
     private val flights = database.getCollection<FlightCacheDocument>("flights")
     private val daily = database.getCollection<DailyCounterDocument>("daily_counters")
 
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+
     private val index = FlightIndex(object : FlightStore {
         override suspend fun loadAll() = flights.find().toList()
         override suspend fun save(doc: FlightCacheDocument) {
             flights.replaceOne(FlightCacheDocument::id eq doc.id, doc, ReplaceOptions().upsert(true))
         }
-    }, CoroutineScope(SupervisorJob() + Dispatchers.IO))
+    }, scope)
 
-    init {
-        // Unique index on date makes the upsert in tryAcquireAeroApiSlot truly atomic —
-        // without it, concurrent requests can create duplicate date documents and bypass the cap.
-        runBlocking {
-            runCatching {
-                withTimeout(5_000) { daily.ensureUniqueIndex(DailyCounterDocument::date) }
-            }.onFailure { log.warn("Could not ensure daily_counters index: {}", it.message) }
+    private val budget = DailyBudget(object : CounterStore {
+        override suspend fun find(date: String) = daily.findOne(DailyCounterDocument::date eq date)
+        override suspend fun save(doc: DailyCounterDocument) {
+            daily.replaceOne(DailyCounterDocument::id eq doc.id, doc, ReplaceOptions().upsert(true))
         }
-    }
+    }, scope, today = LocalDate.now(ZoneOffset.UTC).toString())
 
     override suspend fun getCachedFlight(callsign: String): FlightCacheDocument? = index.get(callsign)
 
@@ -92,27 +89,6 @@ class MongoProvider(config: AppConfig) : FlightCacheRepository {
         )
     }
 
-    override suspend fun tryAcquireAeroApiSlot(utcDate: String, maxPerDay: Int): Boolean {
-        // 1) Ensure doc exists (important: also set count=0 on insert)
-        daily.updateOne(
-            filter = DailyCounterDocument::date eq utcDate,
-            update = combine(
-                setOnInsert(DailyCounterDocument::date, utcDate),
-                setOnInsert(DailyCounterDocument::count, 0)
-            ),
-            options = UpdateOptions().upsert(true)
-        )
-
-        // 2) Atomically increment if below max
-        val res = daily.updateOne(
-            filter = and(
-                DailyCounterDocument::date eq utcDate,
-                DailyCounterDocument::count lt maxPerDay
-            ),
-            update = inc(DailyCounterDocument::count, 1)
-        )
-
-        return res.matchedCount == 1L
-    }
-
+    override suspend fun tryAcquireAeroApiSlot(utcDate: String, maxPerDay: Int): Boolean =
+        budget.tryAcquire(utcDate, maxPerDay)
 }
